@@ -1,0 +1,114 @@
+/* Copyright 2025-2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#pragma once
+
+#include <cstdint>
+#include <nlohmann/json_fwd.hpp>
+#include <vector>
+
+#include "core/common/macros.h"
+#include "core/framework/config/option_category.h"
+
+namespace xllm {
+
+class JsonReader;
+
+class ExecutionConfig final {
+ public:
+  ExecutionConfig() = default;
+  ~ExecutionConfig() = default;
+
+  static ExecutionConfig& get_instance();
+
+  void from_flags();
+  void from_json(const JsonReader& json);
+  void append_config_json(nlohmann::ordered_json& config_json) const;
+  void initialize();
+  void validate() const;
+
+  [[nodiscard]] static const OptionCategory& option_category() {
+    static const OptionCategory kOptionCategory = {
+        "EXECUTION OPTIONS",
+        {"enable_graph",
+         "enable_static_kernel",
+         "static_kernel_cache_dir",
+         "disable_graph_warmup",
+         "graph_capture_sizes",
+         "enable_graph_double_buffer",
+         "enable_graph_mode_decode_no_padding",
+         "enable_prefill_piecewise_graph",
+         "enable_graph_vmm_pool",
+         "max_tokens_for_graph_mode",
+         "acl_graph_decode_batch_size_limit",
+         "enable_shm",
+         "use_contiguous_input_buffer",
+         "input_shm_size",
+         "output_shm_size",
+         "forward_execution_timeout_ms",
+         "random_seed",
+         "enable_fia_decode",
+         "enable_graph_aux_hidden_states"}};
+    return kOptionCategory;
+  }
+
+  PROPERTY(bool, enable_graph) = false;
+
+  PROPERTY(bool, enable_static_kernel) = false;
+
+  // Empty selects $XDG_CACHE_HOME/xllm/static_kernel or ~/.cache/xllm/...
+  PROPERTY(std::string, static_kernel_cache_dir) = "";
+
+  PROPERTY(bool, disable_graph_warmup) = false;
+
+  // Per DP rank: decode token rows on NPU, additional request buckets for
+  // warmup and live decode graph selection on native MLU.
+  PROPERTY(std::vector<int32_t>, graph_capture_sizes);
+
+  PROPERTY(bool, enable_graph_double_buffer) = true;
+
+  PROPERTY(bool, enable_graph_mode_decode_no_padding) = false;
+
+  PROPERTY(bool, enable_prefill_piecewise_graph) = false;
+
+  PROPERTY(bool, enable_graph_vmm_pool) = true;
+
+  PROPERTY(int32_t, max_tokens_for_graph_mode) = 2048;
+
+  PROPERTY(int32_t, acl_graph_decode_batch_size_limit) = 16;
+
+  PROPERTY(bool, enable_shm) = false;
+
+  PROPERTY(bool, use_contiguous_input_buffer) = true;
+
+  PROPERTY(uint64_t, input_shm_size) = 1024;
+
+  PROPERTY(uint64_t, output_shm_size) = 128;
+
+  PROPERTY(int32_t, forward_execution_timeout_ms) = 300000;
+
+  PROPERTY(int32_t, random_seed) = -1;
+
+  PROPERTY(bool, enable_fia_decode) = false;
+
+  // Allows a graph-captured Python target to publish its aux hidden states to
+  // the draft model instead of being forced onto the eager runner. Only the
+  // deepseek_v41 target is whitelisted; every other aux-capture target (and
+  // every draft) stays eager. Off by default so the runtime behaviour is
+  // unchanged until the graph path is validated on hardware.
+  PROPERTY(bool, enable_graph_aux_hidden_states) = false;
+};
+
+}  // namespace xllm

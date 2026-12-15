@@ -1,0 +1,1469 @@
+/* Copyright 2025-2026 The xLLM Authors.
+Copyright 2024 The ScaleLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include "hf_model_loader.h"
+
+#include <absl/strings/match.h>
+#include <absl/strings/str_replace.h>
+#include <fcntl.h>
+#include <glog/logging.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <torch/torch.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <boost/algorithm/string.hpp>
+#include <cctype>
+#include <filesystem>
+#include <limits>
+#include <optional>
+#include <regex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "core/common/version_singleton.h"
+#include "core/framework/config/model_config.h"
+#include "core/framework/state_dict/safetensors/safetensors.h"
+#include "core/framework/tokenizer/fast_tokenizer.h"
+#include "core/framework/tokenizer/sentencepiece_tokenizer.h"
+#include "core/framework/tokenizer/tiktoken_tokenizer.h"
+#include "core/framework/tokenizer/tokenizer_factory.h"
+#include "core/platform/device.h"
+#include "core/platform/platform.h"
+#include "core/util/blocking_counter.h"
+#include "core/util/json_reader.h"
+#include "core/util/model_config_utils.h"
+#include "core/util/scope_guard.h"
+#include "core/util/tensor_helper.h"
+#include "core/util/utils.h"
+#include "models/model_registry.h"
+
+namespace xllm {
+
+namespace {
+
+// Speculators-format draft configs (e.g. GLM-5.2 DSpark) nest the backbone
+// under transformer_layer_config; lift it (and flatten rope_parameters) so the
+// flat qwen3 loader sees the backbone fields at the top level.
+void lift_speculators_config(nlohmann::json& config) {
+  if (!config.contains("speculators_model_type") ||
+      !config.contains("transformer_layer_config")) {
+    return;
+  }
+  const auto& tlc = config["transformer_layer_config"];
+  if (tlc.is_object()) {
+    for (const auto& [k, v] : tlc.items()) {
+      if (!v.is_null() && !config.contains(k)) {
+        config[k] = v;
+      }
+    }
+  }
+  if (config.contains("rope_parameters") &&
+      config["rope_parameters"].is_object()) {
+    const auto& rope = config["rope_parameters"];
+    if (rope.contains("rope_theta") && !config.contains("rope_theta")) {
+      config["rope_theta"] = rope["rope_theta"];
+    }
+    if (rope.contains("factor") && !config.contains("rope_scaling")) {
+      config["rope_scaling"] = rope;
+    }
+  }
+}
+
+void normalize_config_torch_dtype(JsonReader& reader) {
+  nlohmann::json& config = reader.mutable_data();
+  if (!config.contains("torch_dtype") && config.contains("dtype")) {
+    config["torch_dtype"] = config["dtype"];
+  }
+  lift_speculators_config(config);
+}
+
+bool is_compressed_tensors_fp8_scheme(const nlohmann::json& config) {
+  auto type_it = config.find("type");
+  auto num_bits_it = config.find("num_bits");
+  return type_it != config.end() && !type_it->is_null() &&
+         num_bits_it != config.end() && !num_bits_it->is_null() &&
+         boost::iequals(type_it->get<std::string>(), "float") &&
+         num_bits_it->get<int64_t>() == 8;
+}
+
+const nlohmann::json* get_compressed_tensors_config(
+    const nlohmann::json& data,
+    const JsonReader& reader,
+    const std::string& config_key) {
+  const auto quant_method =
+      reader.value<std::string>(config_key + ".quant_method");
+  if (!quant_method.has_value() ||
+      !boost::iequals(*quant_method, "compressed-tensors")) {
+    return nullptr;
+  }
+
+  auto quant_config_it = data.find(config_key);
+  if (quant_config_it == data.end() || !quant_config_it->is_object()) {
+    LOG(ERROR) << config_key << " must be an object for "
+               << "compressed-tensors quantization.";
+    return nullptr;
+  }
+  return &(*quant_config_it);
+}
+
+bool is_compressed_int_scheme(const nlohmann::json& scheme,
+                              int64_t expected_bits,
+                              bool expected_dynamic) {
+  const auto type_it = scheme.find("type");
+  const auto bits_it = scheme.find("num_bits");
+  const auto dynamic_it = scheme.find("dynamic");
+  const bool dynamic = dynamic_it != scheme.end() && !dynamic_it->is_null() &&
+                       dynamic_it->get<bool>();
+  return type_it != scheme.end() && type_it->is_string() &&
+         boost::iequals(type_it->get<std::string>(), "int") &&
+         bits_it != scheme.end() && bits_it->get<int64_t>() == expected_bits &&
+         dynamic == expected_dynamic;
+}
+
+bool load_ct_int_config(const nlohmann::json& config, QuantArgs& args) {
+  if ((config.contains("kv_cache_scheme") &&
+       !config.at("kv_cache_scheme").is_null()) ||
+      (config.contains("transform_config") &&
+       !config.at("transform_config").is_null() &&
+       !config.at("transform_config").empty())) {
+    LOG(ERROR) << "Unsupported compressed-tensors KV-cache or transform scheme";
+    return false;
+  }
+  std::vector<CompressedQuantGroup> groups;
+  groups.reserve(config.at("config_groups").size());
+  for (const auto& [name, group] : config.at("config_groups").items()) {
+    if (!group.is_object() || !group.contains("weights") ||
+        !group.at("weights").is_object() ||
+        !group.contains("input_activations") ||
+        !group.at("input_activations").is_object()) {
+      LOG(ERROR) << "Invalid compressed-tensors group: " << name;
+      return false;
+    }
+    const auto& weights = group.at("weights");
+    const auto& activations = group.at("input_activations");
+    CompressedQuantGroup scheme;
+    scheme.bits = weights.value("num_bits", 0);
+    scheme.preserve_smooth = weights.value("preserve_smooth", false);
+    const bool w4 = scheme.bits == 4;
+    const auto format_it = group.find("format");
+    const std::string format = format_it != group.end() && !format_it->is_null()
+                                   ? format_it->get<std::string>()
+                                   : config.value("format", "int-quantized");
+    // MLU SmoothQuant exporters may retain the fakequant label for W8A8.
+    // W4A8 still requires an explicit LE-packed format; its layout differs.
+    const bool mlu_smooth_w8a8 = Platform::is_mlu() && scheme.bits == 8 &&
+                                 scheme.preserve_smooth &&
+                                 format == "fakequant";
+    const bool supported_format =
+        format == (w4 ? "int4-le-pack-quantized" : "int-quantized") ||
+        mlu_smooth_w8a8;
+    if ((scheme.bits != 4 && scheme.bits != 8) ||
+        !is_compressed_int_scheme(weights, scheme.bits, false) ||
+        !is_compressed_int_scheme(activations, 8, true) || !supported_format ||
+        !weights.value("symmetric", true) ||
+        !activations.value("symmetric", true) ||
+        weights.value("strategy", "channel") != (w4 ? "group" : "channel") ||
+        activations.value("strategy", "token") != "token" ||
+        activations.value("preserve_smooth", false) ||
+        (group.contains("output_activations") &&
+         !group.at("output_activations").is_null())) {
+      LOG(ERROR) << "Unsupported compressed-tensors integer scheme: " << name;
+      return false;
+    }
+    if (w4) {
+      if (!weights.contains("group_size") || weights.at("group_size") != 128) {
+        LOG(ERROR) << "Compressed-tensors W4A8 requires group_size=128: "
+                   << name;
+        return false;
+      }
+      scheme.group_size = 128;
+    }
+    scheme.targets = group.value("targets", std::vector<std::string>{"Linear"});
+    if (scheme.targets.empty()) {
+      LOG(ERROR) << "Empty compressed-tensors targets: " << name;
+      return false;
+    }
+    for (const auto& target : scheme.targets) {
+      if (target.rfind("re:", 0) != 0) {
+        continue;
+      }
+      try {
+        const std::regex pattern(target.substr(3));
+      } catch (const std::regex_error& error) {
+        LOG(ERROR) << "Invalid compressed-tensors target: " << target << ": "
+                   << error.what();
+        return false;
+      }
+    }
+    groups.emplace_back(std::move(scheme));
+  }
+  if (groups.empty()) {
+    LOG(ERROR) << "Compressed-tensors config_groups is empty";
+    return false;
+  }
+  args.compressed_groups() = std::move(groups);
+  args.bits() = 8;
+  args.is_sym() = true;
+  args.activation_dynamic() = true;
+  args.is_compressed_tensors_w8a8_dynamic() = true;
+  return true;
+}
+
+bool load_ct_quant_config(const nlohmann::json& config, QuantArgs& quant_args) {
+  quant_args.quant_method() = "compressed-tensors";
+  quant_args.ignored_modules() =
+      config.value("ignore", std::vector<std::string>{});
+  auto config_groups_it = config.find("config_groups");
+  if (config_groups_it == config.end() || !config_groups_it->is_object()) {
+    LOG(ERROR) << "config_groups must be an object for "
+               << "compressed-tensors quantization.";
+    return false;
+  }
+
+  if (config.value("format", "int-quantized") == "mixed-precision") {
+    return load_ct_int_config(config, quant_args);
+  }
+
+  for (const auto& [group_name, group] : config_groups_it->items()) {
+    if (!group.is_object()) {
+      continue;
+    }
+
+    auto weights_it = group.find("weights");
+    auto input_activations_it = group.find("input_activations");
+    if (weights_it == group.end() || input_activations_it == group.end() ||
+        !weights_it->is_object() || !input_activations_it->is_object()) {
+      continue;
+    }
+
+    if (!is_compressed_tensors_fp8_scheme(*weights_it) ||
+        !is_compressed_tensors_fp8_scheme(*input_activations_it)) {
+      if ((is_compressed_int_scheme(*weights_it, 8, false) ||
+           is_compressed_int_scheme(*weights_it, 4, false)) &&
+          is_compressed_int_scheme(*input_activations_it, 8, true)) {
+        return load_ct_int_config(config, quant_args);
+      }
+      continue;
+    }
+
+    quant_args.quant_method() = kQuantMethodFp8;
+    quant_args.bits() = 8;
+    quant_args.moe_weight_bits() = 8;
+
+    auto dynamic_it = input_activations_it->find("dynamic");
+    if (dynamic_it != input_activations_it->end() && !dynamic_it->is_null()) {
+      quant_args.activation_dynamic() = dynamic_it->get<bool>();
+    }
+    return true;
+  }
+
+  LOG(ERROR) << "Failed to find a supported FP8 or dynamic INT8 scheme in "
+                "compressed-tensors config_groups";
+  return false;
+}
+
+bool validate_smoothquant_mixed_w4a8(const JsonReader& reader,
+                                     QuantArgs& quant_args,
+                                     bool only_expert_per_group) {
+  const auto expert_weight_precision =
+      reader.value<std::string>("quantization_config.expert_weight_precision");
+  const int64_t experts_weight_bits =
+      reader.value_or<int64_t>("quantization_config.experts_weight_bits", 0);
+
+  const bool is_w4a8 = (expert_weight_precision.has_value() &&
+                        boost::iequals(*expert_weight_precision, "int4")) ||
+                       experts_weight_bits == 4;
+  if (!is_w4a8) {
+    return true;
+  }
+
+  quant_args.moe_weight_bits() = 4;
+
+  if (!only_expert_per_group) {
+    LOG(ERROR) << "DeepSeek mixed W4A8 requires "
+                  "quantization_config.only_expert_per_group=true.";
+    return false;
+  }
+  if (quant_args.quant_method() != "smoothquant") {
+    LOG(ERROR) << "DeepSeek mixed W4A8 only supports "
+                  "quant_method=smoothquant.";
+    return false;
+  }
+  if (quant_args.bits() != 8) {
+    LOG(ERROR) << "DeepSeek mixed W4A8 requires quantization_config.bits=8, "
+               << "but got bits=" << quant_args.bits();
+    return false;
+  }
+
+  const auto weight_precision =
+      reader.value<std::string>("quantization_config.weight_precision");
+  if (weight_precision.has_value() &&
+      !boost::iequals(*weight_precision, "int8")) {
+    LOG(ERROR) << "DeepSeek mixed W4A8 requires weight_precision=int8, but got "
+               << *weight_precision;
+    return false;
+  }
+
+  const auto activation_precision =
+      reader.value<std::string>("quantization_config.activation_precision");
+  if (activation_precision.has_value() &&
+      !boost::iequals(*activation_precision, "int8")) {
+    LOG(ERROR)
+        << "DeepSeek mixed W4A8 requires activation_precision=int8, but got "
+        << *activation_precision;
+    return false;
+  }
+
+  const auto expert_activation_precision = reader.value<std::string>(
+      "quantization_config.expert_activation_precision");
+  if (expert_activation_precision.has_value() &&
+      !boost::iequals(*expert_activation_precision, "int8")) {
+    LOG(ERROR) << "DeepSeek mixed W4A8 requires "
+                  "expert_activation_precision=int8, but got "
+               << *expert_activation_precision;
+    return false;
+  }
+  return true;
+}
+
+bool try_parse_layer_id_with_prefix(const std::string& tensor_name,
+                                    const std::string& prefix,
+                                    int64_t* layer_id) {
+  if (!absl::StartsWith(tensor_name, prefix) || layer_id == nullptr) {
+    return false;
+  }
+
+  const size_t begin = prefix.size();
+  if (begin >= tensor_name.size() ||
+      !std::isdigit(static_cast<unsigned char>(tensor_name[begin]))) {
+    return false;
+  }
+
+  int64_t value = 0;
+  size_t end = begin;
+  while (end < tensor_name.size() &&
+         std::isdigit(static_cast<unsigned char>(tensor_name[end]))) {
+    const int digit = tensor_name[end] - '0';
+    if (value > (std::numeric_limits<int64_t>::max() - digit) / 10) {
+      return false;
+    }
+    value = value * 10 + digit;
+    ++end;
+  }
+  if (end >= tensor_name.size() || tensor_name[end] != '.') {
+    return false;
+  }
+
+  *layer_id = value;
+  return true;
+}
+
+bool try_parse_layer_id(const std::string& tensor_name, int64_t* layer_id) {
+  static const std::vector<std::string> kLayerPrefixes = {
+      "model.layers.", "layers.", "transformer.layers."};
+  for (const auto& prefix : kLayerPrefixes) {
+    if (try_parse_layer_id_with_prefix(tensor_name, prefix, layer_id)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::string infer_quantize_type_from_desc(bool has_w4a8_dynamic,
+                                          bool has_w8a8_dynamic) {
+  if (has_w4a8_dynamic) {
+    return "w4a8_dynamic";
+  }
+  if (has_w8a8_dynamic) {
+    return "w8a8_dynamic";
+  }
+  return "";
+}
+
+class ScopedMmap {
+ public:
+  ~ScopedMmap() {
+    if (mapped_addr_ != MAP_FAILED) {
+      munmap(mapped_addr_, mapped_size_);
+    }
+    if (fd_ >= 0) {
+      close(fd_);
+    }
+  }
+
+  bool map_read_only(const std::string& file_path) {
+    fd_ = open(file_path.c_str(), O_RDONLY);
+    if (fd_ < 0) {
+      PLOG(ERROR) << "Failed to open safetensors file: " << file_path;
+      return false;
+    }
+
+    struct stat sb;
+    if (fstat(fd_, &sb) != 0) {
+      PLOG(ERROR) << "Failed to stat safetensors file: " << file_path;
+      return false;
+    }
+    if (sb.st_size <= 0) {
+      LOG(ERROR) << "Safetensors file is empty: " << file_path;
+      return false;
+    }
+    mapped_size_ = static_cast<size_t>(sb.st_size);
+    mapped_addr_ = mmap(nullptr, mapped_size_, PROT_READ, MAP_PRIVATE, fd_, 0);
+    if (mapped_addr_ == MAP_FAILED) {
+      PLOG(ERROR) << "Failed to mmap safetensors file: " << file_path;
+      return false;
+    }
+    return true;
+  }
+
+  const uint8_t* data() const {
+    return static_cast<const uint8_t*>(mapped_addr_);
+  }
+
+  size_t size() const { return mapped_size_; }
+
+ private:
+  void* mapped_addr_ = MAP_FAILED;
+  size_t mapped_size_ = 0;
+  int fd_ = -1;
+};
+
+bool try_compute_tensor_nbytes(const View* tensor_view, int64_t* nbytes) {
+  if (tensor_view == nullptr || nbytes == nullptr) {
+    return false;
+  }
+
+  if (tensor_view->stop < tensor_view->start) {
+    return false;
+  }
+  const size_t byte_size = tensor_view->stop - tensor_view->start;
+  if (byte_size > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+    return false;
+  }
+  *nbytes = static_cast<int64_t>(byte_size);
+  return true;
+}
+
+bool log_safetensors_error(::Status status,
+                           const char* op,
+                           const std::string& weights_file,
+                           const char* tensor_name = nullptr) {
+  if (status == ::Status::Ok) {
+    return true;
+  }
+  if (tensor_name == nullptr) {
+    LOG(ERROR) << op << " failed for " << weights_file
+               << ", status=" << static_cast<int>(status);
+  } else {
+    LOG(ERROR) << op << " failed for " << weights_file
+               << ", tensor_name=" << tensor_name
+               << ", status=" << static_cast<int>(status);
+  }
+  return false;
+}
+
+void check_safetensors_cleanup(::Status status,
+                               const char* op,
+                               const std::string& weights_file,
+                               const char* tensor_name = nullptr) {
+  if (tensor_name == nullptr) {
+    CHECK(status == ::Status::Ok)
+        << op << " cleanup failed for " << weights_file
+        << ", status=" << static_cast<int>(status);
+  } else {
+    CHECK(status == ::Status::Ok)
+        << op << " cleanup failed for " << weights_file
+        << ", tensor_name=" << tensor_name
+        << ", status=" << static_cast<int>(status);
+  }
+}
+
+}  // namespace
+
+// Normalizes speculators-format and legacy Eagle3 draft configs toward
+// qwen3_eagle3: sets model_type and resolves use_qk_norm (explicit value wins,
+// else inferred from the layer type). The backbone lift is left to
+// normalize_config_torch_dtype.
+void normalize_speculators_config(nlohmann::json* config) {
+  // Legacy Eagle3 configs identify the draft through the architecture name
+  // rather than speculators_model_type. Match the complete names so ordinary
+  // Llama checkpoints remain unchanged.
+  const auto model_type_it = config->find("model_type");
+  const bool is_legacy_llama = model_type_it != config->end() &&
+                               model_type_it->is_string() &&
+                               model_type_it->get<std::string>() == "llama";
+  const auto architectures_it = config->find("architectures");
+  if (is_legacy_llama && architectures_it != config->end() &&
+      architectures_it->is_array() && !architectures_it->empty()) {
+    const auto& architecture = architectures_it->front();
+    if (architecture.is_string()) {
+      const std::string name = architecture.get<std::string>();
+      if (name == "LlamaForCausalLMEagle3" ||
+          name == "Eagle3LlamaForCausalLM") {
+        (*config)["model_type"] = "qwen3_eagle3";
+        return;
+      }
+    }
+  }
+
+  // JsonReader treats null like a missing key; match that contract here so a
+  // config that explicitly writes "speculators_model_type": null parses
+  // instead of throwing nlohmann type_error.302 from json::value().
+  const auto spec_type_it = config->find("speculators_model_type");
+  if (spec_type_it == config->end() || !spec_type_it->is_string() ||
+      spec_type_it->get<std::string>() != "eagle3") {
+    return;
+  }
+  const auto layer_it = config->find("transformer_layer_config");
+  CHECK(layer_it != config->end() && layer_it->is_object())
+      << "speculators eagle3 draft config requires a "
+         "transformer_layer_config object";
+  const std::string layer_model_type = layer_it->value("model_type", "");
+  const bool layer_use_qk_norm =
+      layer_it->value("use_qk_norm", layer_model_type == "qwen3");
+  (*config)["model_type"] = "qwen3_eagle3";
+  if (!config->contains("use_qk_norm")) {
+    (*config)["use_qk_norm"] = layer_use_qk_norm;
+  }
+}
+
+bool load_quant_cfg(const JsonReader& reader, QuantArgs& quant_args) {
+  if (!reader.contains("quantization_config") &&
+      !reader.contains("compression_config")) {
+    return true;
+  }
+
+  const bool only_expert_per_group =
+      reader.value_or<bool>("quantization_config.only_expert_per_group", false);
+  quant_args.only_expert_per_group() = only_expert_per_group;
+
+  if (auto v = reader.value<std::string>("quantization_config.quant_method")) {
+    quant_args.quant_method() = v.value();
+  }
+  // The scheme parser validates backend-specific export formats.
+  const nlohmann::json data = reader.data();
+  const nlohmann::json* ct_config =
+      get_compressed_tensors_config(data, reader, "quantization_config");
+  if (ct_config == nullptr) {
+    ct_config =
+        get_compressed_tensors_config(data, reader, "compression_config");
+  }
+  if (ct_config != nullptr) {
+    return load_ct_quant_config(*ct_config, quant_args);
+  }
+  if (auto v = reader.value<int64_t>("quantization_config.bits")) {
+    quant_args.bits() = v.value();
+    quant_args.moe_weight_bits() = v.value();
+  }
+  if (auto v = reader.value<int64_t>("quantization_config.group_size")) {
+    quant_args.group_size() = v.value();
+  }
+  if (auto v = reader.value<bool>("quantization_config.desc_act")) {
+    quant_args.desc_act() = v.value();
+  }
+  if (auto v = reader.value<bool>("quantization_config.sym")) {
+    quant_args.is_sym() = v.value();
+  }
+  if (auto v =
+          reader.value<std::string>("quantization_config.activation_scheme")) {
+    std::string activation_scheme = v.value();
+    if (boost::iequals(activation_scheme, "static")) {
+      quant_args.activation_dynamic() = false;
+    } else if (boost::iequals(activation_scheme, "dynamic")) {
+      quant_args.activation_dynamic() = true;
+    } else {
+      LOG(ERROR) << "quantization_config.activation_scheme only support "
+                    "dynamic and static.";
+      return false;
+    }
+  }
+  if (auto v = reader.value<std::string>("quantization_config.fmt")) {
+    // TODO(liangzhiwei20): check fp8 quantization format
+    quant_args.fmt() = v.value();
+  }
+  if (reader.contains("quantization_config.weight_block_size")) {
+    const auto& data = reader.data();
+    quant_args.weight_block_size() =
+        data["quantization_config"]["weight_block_size"]
+            .get<std::vector<int64_t>>();
+  }
+
+  return validate_smoothquant_mixed_w4a8(
+      reader, quant_args, only_expert_per_group);
+}
+
+HFModelLoader::HFModelLoader(const std::string& model_weights_path)
+    : model_weights_path_(model_weights_path) {
+  CHECK(load_args(model_weights_path))
+      << "Failed to load model args from " << model_weights_path;
+  // try to load safetensors first
+  for (const auto& entry :
+       std::filesystem::directory_iterator(model_weights_path)) {
+    // load bin or safe tensors
+    if (entry.path().extension() == ".safetensors") {
+      model_weights_files_.push_back(entry.path().string());
+    }
+  }
+  CHECK(!model_weights_files_.empty())
+      << "Failed to find model weights files in " << model_weights_path;
+  // sort the model weights files by name
+  std::sort(model_weights_files_.begin(), model_weights_files_.end());
+
+  threadpool_ = std::make_unique<ThreadPool>(
+      /*num_threads=*/32,
+      /*cpu_binding=*/false,
+      /*pool_name=*/"HFModelLoader.load_weights");
+}
+
+std::unique_ptr<Tokenizer> HFModelLoader::tokenizer() const {
+  return TokenizerFactory::create_tokenizer(model_weights_path_,
+                                            tokenizer_args_);
+}
+
+std::vector<std::unique_ptr<StateDict>>& HFModelLoader::get_state_dicts() {
+  if (state_dicts_.empty()) {
+    // load state dict
+    state_dicts_.reserve(model_weights_files_.size());
+    auto file_cnt = model_weights_files_.size();
+    BlockingCounter counter(file_cnt);
+    state_dicts_.resize(model_weights_files_.size());
+    for (int file_id = 0; file_id < file_cnt; file_id++) {
+      threadpool_->schedule([this, file_id, &counter]() mutable {
+        LOG(INFO) << "Loading model weights from "
+                  << model_weights_files_[file_id];
+        state_dicts_[file_id] = std::move(
+            StateDictFromSafeTensor::load(model_weights_files_[file_id]));
+        counter.decrement_count();
+      });
+    }
+    counter.wait();
+  }
+  return state_dicts_;
+}
+
+int64_t HFModelLoader::get_max_decoder_layer_weight_size() const {
+  constexpr int64_t kInvalidLayerSize = -1;
+  if (args_.n_layers() <= 0) {
+    LOG(ERROR) << "Invalid n_layers for decoder size estimation: "
+               << args_.n_layers();
+    return kInvalidLayerSize;
+  }
+
+  std::vector<int64_t> layer_sizes(static_cast<size_t>(args_.n_layers()), 0);
+
+  for (const auto& weights_file : model_weights_files_) {
+    ScopedMmap mapping;
+    if (!mapping.map_read_only(weights_file)) {
+      return kInvalidLayerSize;
+    }
+
+    Handle* handle = nullptr;
+    if (!log_safetensors_error(
+            safetensors_deserialize(&handle, mapping.data(), mapping.size()),
+            "safetensors_deserialize",
+            weights_file)) {
+      return kInvalidLayerSize;
+    }
+    xllm::ScopeGuard handle_guard([&] {
+      if (handle != nullptr) {
+        check_safetensors_cleanup(
+            safetensors_destroy(handle), "safetensors_destroy", weights_file);
+        handle = nullptr;
+      }
+    });
+
+    const char* const* tensor_names = nullptr;
+    size_t num_tensors = 0;
+    if (!log_safetensors_error(
+            safetensors_names(handle, &tensor_names, &num_tensors),
+            "safetensors_names",
+            weights_file)) {
+      return kInvalidLayerSize;
+    }
+    xllm::ScopeGuard names_guard([&] {
+      if (tensor_names != nullptr) {
+        check_safetensors_cleanup(
+            safetensors_free_names(tensor_names, num_tensors),
+            "safetensors_free_names",
+            weights_file);
+        tensor_names = nullptr;
+        num_tensors = 0;
+      }
+    });
+
+    for (size_t i = 0; i < num_tensors; ++i) {
+      const char* tensor_name_cstr = tensor_names[i];
+      const std::string tensor_name(tensor_name_cstr);
+      int64_t layer_id = -1;
+      if (!try_parse_layer_id(tensor_name, &layer_id) || layer_id < 0 ||
+          layer_id >= args_.n_layers()) {
+        continue;
+      }
+
+      View* tensor_view = nullptr;
+      if (!log_safetensors_error(
+              safetensors_get_tensor(handle, &tensor_view, tensor_name_cstr),
+              "safetensors_get_tensor",
+              weights_file,
+              tensor_name_cstr)) {
+        return kInvalidLayerSize;
+      }
+      xllm::ScopeGuard tensor_guard([&] {
+        if (tensor_view != nullptr) {
+          check_safetensors_cleanup(safetensors_free_tensor(tensor_view),
+                                    "safetensors_free_tensor",
+                                    weights_file,
+                                    tensor_name_cstr);
+          tensor_view = nullptr;
+        }
+      });
+
+      int64_t tensor_nbytes = 0;
+      if (!try_compute_tensor_nbytes(tensor_view, &tensor_nbytes)) {
+        LOG(ERROR) << "Failed to compute tensor bytes for tensor_name="
+                   << tensor_name << " in " << weights_file;
+        return kInvalidLayerSize;
+      }
+
+      if (layer_sizes[static_cast<size_t>(layer_id)] >
+          std::numeric_limits<int64_t>::max() - tensor_nbytes) {
+        LOG(ERROR) << "Decoder layer size overflow while accumulating layer "
+                   << layer_id;
+        return kInvalidLayerSize;
+      }
+      layer_sizes[static_cast<size_t>(layer_id)] += tensor_nbytes;
+    }
+  }
+
+  int64_t max_layer_size = 0;
+  int64_t observed_layers = 0;
+  for (const int64_t layer_size : layer_sizes) {
+    if (layer_size > 0) {
+      ++observed_layers;
+      max_layer_size = std::max(max_layer_size, layer_size);
+    }
+  }
+  if (max_layer_size <= 0) {
+    LOG(ERROR) << "Failed to detect decoder-layer tensor sizes from "
+                  "safetensors metadata.";
+    return kInvalidLayerSize;
+  }
+
+  if (observed_layers != args_.n_layers()) {
+    LOG(WARNING) << "Observed decoder layer sizes for " << observed_layers
+                 << "/" << args_.n_layers()
+                 << " layers while estimating max layer size.";
+  }
+
+  LOG(INFO) << "get_max_decoder_layer_weight_size: max_layer_size="
+            << max_layer_size << ", observed_layers=" << observed_layers << "/"
+            << args_.n_layers();
+  return max_layer_size;
+}
+
+bool HFModelLoader::load_args(const std::string& model_weights_path) {
+  if (!load_model_args(model_weights_path)) {
+    LOG(ERROR) << "Failed to load model args from " << model_weights_path;
+    return false;
+  }
+
+  if (!load_quant_args(model_weights_path)) {
+    LOG(ERROR) << "Failed to load quant args from " << model_weights_path;
+    return false;
+  }
+
+  if (!load_tokenizer_args(model_weights_path)) {
+    LOG(ERROR) << "Failed to load tokenizer args from " << model_weights_path;
+    return false;
+  }
+
+  if (!load_image_preprocessor_args(model_weights_path)) {
+    LOG(ERROR) << "Failed to load image preprocess args from "
+               << model_weights_path;
+    return false;
+  }
+
+  if (!load_video_preprocessor_args(model_weights_path)) {
+    LOG(ERROR) << "Failed to load video preprocess args from "
+               << model_weights_path;
+    return false;
+  }
+
+  if (!load_audio_preprocessor_args(model_weights_path)) {
+    LOG(ERROR) << "Failed to load audio preprocess args from "
+               << model_weights_path;
+    return false;
+  }
+
+  // Some hacky logics to support loading of old models
+  // always use float16 for quantization
+  // TODO: support quantization for other data types
+  if (!quant_args_.quant_method().empty() && args_.dtype() != "bfloat16") {
+    LOG(WARNING) << "Overwriting dtype from " << args_.dtype()
+                 << " to float16 for quantization";
+    args_.dtype() = "bfloat16";
+  }
+
+  return true;
+}
+
+bool HFModelLoader::load_model_args(const std::string& model_weights_path) {
+  JsonReader reader;
+  const std::string args_file_path = model_weights_path + "/config.json";
+  if (!reader.parse(args_file_path)) {
+    LOG(ERROR) << "Failed to parse model args file: " << args_file_path;
+    return false;
+  }
+
+  normalize_speculators_config(&reader.mutable_data());
+
+  const std::string model_type =
+      util::get_model_type(reader,
+                           std::filesystem::path(model_weights_path),
+                           ModelConfig::get_instance().backend());
+
+  std::string resolved_model_type;
+  std::string error_message;
+  if (!resolve_model_registration_name(
+          model_type, &resolved_model_type, &error_message)) {
+    LOG(ERROR) << error_message;
+    return false;
+  }
+
+  auto model_args_loader =
+      ModelRegistry::get_model_args_loader(resolved_model_type);
+  if (model_args_loader == nullptr) {
+    LOG(ERROR) << "Failed to find model args loader for model type "
+               << resolved_model_type;
+    return false;
+  }
+  normalize_config_torch_dtype(reader);
+  model_args_loader(reader, &args_);
+  args_.enable_mla(
+      util::should_enable_mla(std::filesystem::path(model_weights_path),
+                              ModelConfig::get_instance().backend()));
+
+  return true;
+}
+
+bool HFModelLoader::load_quant_args(const std::string& model_weights_path) {
+  JsonReader reader;
+  const std::string args_file_path = model_weights_path + "/config.json";
+  if (!reader.parse(args_file_path)) {
+    LOG(ERROR) << "Failed to parse model args file: " << args_file_path;
+    return false;
+  }
+
+  normalize_config_torch_dtype(reader);
+
+  if (!load_quant_cfg(reader, quant_args_)) {
+    return false;
+  }
+
+  // load quantization args for npu if exists
+  const bool has_config_quantize = reader.contains("quantize");
+  if (has_config_quantize) {
+    quant_args_.quantize_type() = reader.value_or<std::string>("quantize", "");
+  }
+  if (reader.contains("torch_dtype")) {
+    quant_args_.torch_dtype() = reader.value_or<std::string>("torch_dtype", "");
+  }
+  if (auto v = reader.value<std::string>("quantization_config.version")) {
+    quant_args_.quant_version() = v.value();
+  }
+  if (quant_args_.quantize_type().empty() &&
+      boost::iequals(quant_args_.quant_method(), "w4a8_dynamic")) {
+    quant_args_.quantize_type() = "w4a8_dynamic";
+  }
+  bool model_is_w4a8_dynamic =
+      boost::iequals(quant_args_.quantize_type(), "w4a8_dynamic");
+  if (boost::iequals(quant_args_.quantize_type(), "w4a8_dynamic")) {
+    quant_args_.bits() = 8;
+    quant_args_.moe_weight_bits() = 4;
+    quant_args_.activation_dynamic() = true;
+  }
+
+  bool explicit_quant_group_size =
+      reader.contains("quantization_config.group_size");
+
+  // Ascend-style quant description file.
+  // This file provides per-weight quant types, e.g.
+  // "layers.0.attn.wq_a.weight": "W8A8_DYNAMIC".
+  JsonReader quant_desc_reader;
+  const std::string quant_desc_file_path =
+      model_weights_path + "/quant_model_description.json";
+  if (quant_desc_reader.parse(quant_desc_file_path)) {
+    std::unordered_map<std::string, std::string> quant_descs;
+    const auto quant_desc_data = quant_desc_reader.data();
+    bool desc_model_quant_is_w4a8_dynamic = false;
+    bool desc_has_w4a8 = false;
+    bool desc_has_w8a8 = false;
+    bool desc_has_w4a8_dynamic = false;
+    bool desc_has_w8a8_dynamic = false;
+    if (!quant_desc_data.is_object()) {
+      LOG(WARNING) << "quant_model_description is not a JSON object: "
+                   << quant_desc_file_path;
+    } else {
+      quant_descs.reserve(quant_desc_data.size());
+      for (auto it = quant_desc_data.begin(); it != quant_desc_data.end();
+           ++it) {
+        if (!it.value().is_string()) {
+          continue;
+        }
+        // Keep only tensor-like keys (contains '.'); skip metadata fields such
+        // as model_quant_type/version.
+        if (it.key().find('.') == std::string::npos) {
+          continue;
+        }
+        const std::string quant_type = it.value().get<std::string>();
+        std::string quant_type_lower = quant_type;
+        boost::algorithm::to_lower(quant_type_lower);
+        if (boost::algorithm::starts_with(quant_type_lower, "w4a8")) {
+          desc_has_w4a8 = true;
+        } else if (boost::algorithm::starts_with(quant_type_lower, "w8a8")) {
+          desc_has_w8a8 = true;
+        }
+        if (boost::iequals(quant_type, "w4a8_dynamic")) {
+          desc_has_w4a8_dynamic = true;
+        } else if (boost::iequals(quant_type, "w8a8_dynamic")) {
+          desc_has_w8a8_dynamic = true;
+        }
+        quant_descs.emplace(it.key(), quant_type);
+        std::string mapped_key = it.key();
+        const std::string packed_weight = "weight_packed";
+        if (const auto pos = mapped_key.find(packed_weight);
+            pos != std::string::npos) {
+          mapped_key.replace(pos, packed_weight.size(), "weight");
+          quant_descs.emplace(std::move(mapped_key), quant_type);
+        }
+      }
+    }
+    quant_args_.quant_descs() = std::move(quant_descs);
+    if (desc_has_w4a8) {
+      quant_args_.quant_method() = kQuantMethodAscendInt4;
+    } else if (desc_has_w8a8) {
+      quant_args_.quant_method() = kQuantMethodAscendInt8;
+    }
+    LOG(INFO) << "Loaded quant_model_description from " << quant_desc_file_path
+              << ", quant_desc_count=" << quant_args_.quant_descs().size()
+              << ", quant_method="
+              << (quant_args_.quant_method().empty()
+                      ? "<empty>"
+                      : quant_args_.quant_method());
+
+    const std::string desc_inferred_quantize_type =
+        infer_quantize_type_from_desc(desc_has_w4a8_dynamic,
+                                      desc_has_w8a8_dynamic);
+    if (!has_config_quantize && !desc_inferred_quantize_type.empty()) {
+      quant_args_.quantize_type() = desc_inferred_quantize_type;
+    }
+    if (quant_args_.quantize_type().empty()) {
+      if (auto v = quant_desc_reader.value<std::string>("model_quant_type")) {
+        auto quantize_type = v.value();
+        boost::algorithm::to_lower(quantize_type);
+        quant_args_.quantize_type() = quantize_type;
+        LOG(INFO) << "Fallback quantize_type from quant_model_description: "
+                  << quant_args_.quantize_type();
+      }
+    }
+    desc_model_quant_is_w4a8_dynamic =
+        boost::iequals(quant_args_.quantize_type(), "w4a8_dynamic") ||
+        desc_has_w4a8_dynamic;
+    model_is_w4a8_dynamic =
+        model_is_w4a8_dynamic || desc_model_quant_is_w4a8_dynamic;
+    if (desc_model_quant_is_w4a8_dynamic) {
+      if (quant_args_.quantize_type().empty()) {
+        quant_args_.quantize_type() = "w4a8_dynamic";
+      }
+      quant_args_.bits() = 8;
+      quant_args_.moe_weight_bits() = 4;
+      quant_args_.activation_dynamic() = true;
+    }
+    if (auto v = quant_desc_reader.value<int64_t>("group_size")) {
+      quant_args_.group_size() = v.value();
+      explicit_quant_group_size = true;
+    } else if (desc_model_quant_is_w4a8_dynamic && !explicit_quant_group_size) {
+      // Match va W4A8_DYNAMIC's default. A config value of 0 is still
+      // respected as the per-channel mode.
+      quant_args_.group_size() = 256;
+      explicit_quant_group_size = true;
+    }
+    if (auto v = quant_desc_reader.value<std::string>("version")) {
+      quant_args_.quant_version() = v.value();
+    }
+  }
+  if (model_is_w4a8_dynamic && !explicit_quant_group_size) {
+    quant_args_.group_size() = 256;
+  }
+  if (model_is_w4a8_dynamic && quant_args_.quant_version() != "1.0.0") {
+    LOG(ERROR) << "W4A8_DYNAMIC only supports quant_version 1.0.0, got "
+               << (quant_args_.quant_version().empty()
+                       ? "<empty>"
+                       : quant_args_.quant_version())
+               << ". Please provide quant_model_description.json version "
+                  "\"1.0.0\".";
+    return false;
+  }
+
+  // awq quantization args
+  JsonReader awq_reader;
+  const std::string quant_args_file_path =
+      model_weights_path + "/quant_config.json";
+  if (awq_reader.parse(quant_args_file_path)) {
+    // hardcode the quant_method to awq if not exists
+    quant_args_.quant_method() =
+        awq_reader.value_or<std::string>("quant_method", "awq");
+
+    if (auto v = awq_reader.value<int64_t>("w_bit")) {
+      quant_args_.bits() = v.value();
+    }
+    if (auto v = awq_reader.value<int64_t>("q_group_size")) {
+      quant_args_.group_size() = v.value();
+    }
+  }
+
+  // gptq quantization args
+  const std::string gptq_args_file_path =
+      model_weights_path + "/quantize_config.json";
+  JsonReader gptq_reader;
+  if (gptq_reader.parse(gptq_args_file_path)) {
+    // hardcode the quant_method to gptq if not exists
+    quant_args_.quant_method() =
+        gptq_reader.value_or<std::string>("quant_method", "gptq");
+
+    if (auto v = gptq_reader.value<int64_t>("bits")) {
+      quant_args_.bits() = v.value();
+    }
+    if (auto v = gptq_reader.value<int64_t>("group_size")) {
+      quant_args_.group_size() = v.value();
+    }
+    if (auto v = gptq_reader.value<bool>("desc_act")) {
+      quant_args_.desc_act() = v.value();
+    }
+    if (auto v = gptq_reader.value<bool>("sym")) {
+      quant_args_.is_sym() = v.value();
+    }
+  }
+
+  return true;
+}
+
+namespace {
+std::optional<std::string> load_chat_template_file(const std::string& dir) {
+  // chat_template.json
+  const std::string chat_template_path = dir + "/chat_template.json";
+  JsonReader reader;
+  if (reader.parse(chat_template_path);
+      auto v = reader.value<std::string>("chat_template")) {
+    return v;
+  }
+  // chat_template.jinja
+  const std::string raw_chat_template_path = dir + "/chat_template.jinja";
+  std::ifstream file(raw_chat_template_path);
+  if (file.is_open()) {
+    std::ostringstream content;
+    content << file.rdbuf();
+    file.close();
+    return content.str();
+  }
+  return std::nullopt;
+}
+}  // namespace
+
+bool HFModelLoader::load_tokenizer_args(const std::string& model_weights_path) {
+  // tokenizer args from tokenizer_config.json
+  JsonReader tokenizer_reader;
+  const std::string tokenizer_args_file_path =
+      model_weights_path_ + "/tokenizer_config.json";
+
+  // check if tokenizer.json exists, if exists, set the tokenizer type to fast
+  const std::string tokenizer_json_path =
+      model_weights_path + "/tokenizer.json";
+  if (std::filesystem::exists(tokenizer_json_path)) {
+    tokenizer_args_.tokenizer_type() = "fast";
+    tokenizer_args_.vocab_file() = tokenizer_json_path;
+  }
+
+  if (tokenizer_reader.parse(tokenizer_args_file_path)) {
+    // read chat template if exists
+    if (auto v = load_chat_template_file(model_weights_path_)) {
+      tokenizer_args_.chat_template() = v.value();
+    } else if (auto v = tokenizer_reader.value<std::string>("chat_template")) {
+      tokenizer_args_.chat_template() = v.value();
+    }
+    if (auto v = tokenizer_reader.value<bool>("add_bos_token")) {
+      tokenizer_args_.add_bos_token() = v.value();
+    }
+    if (auto v = tokenizer_reader.value<bool>("add_eos_token")) {
+      tokenizer_args_.add_eos_token() = v.value();
+    }
+    if (auto v = tokenizer_reader.value<std::string>("tokenizer_class")) {
+      tokenizer_args_.tokenizer_class() = v.value();
+    }
+    // read bos_token
+    if (auto v = tokenizer_reader.value<std::string>("bos_token.content")) {
+      tokenizer_args_.bos_token() = v.value();
+    } else if (auto v = tokenizer_reader.value<std::string>("bos_token")) {
+      tokenizer_args_.bos_token() = v.value();
+    }
+    // read eos_token
+    if (auto v = tokenizer_reader.value<std::string>("eos_token.content")) {
+      tokenizer_args_.eos_token() = v.value();
+    } else if (auto v = tokenizer_reader.value<std::string>("eos_token")) {
+      tokenizer_args_.eos_token() = v.value();
+    }
+    // read pad_token
+    if (auto v = tokenizer_reader.value<std::string>("pad_token.content")) {
+      tokenizer_args_.pad_token() = v.value();
+    } else if (auto v = tokenizer_reader.value<std::string>("pad_token")) {
+      tokenizer_args_.pad_token() = v.value();
+    }
+  }
+
+  auto tokenizer_args_loader =
+      ModelRegistry::get_tokenizer_args_loader(args_.model_type());
+  if (tokenizer_args_loader != nullptr) {
+    if (!tokenizer_args_loader(tokenizer_reader, &tokenizer_args_)) {
+      LOG(ERROR) << "Failed to load tokenizer args from "
+                 << tokenizer_args_file_path;
+      return false;
+    }
+  }
+
+  return true;
+}
+
+bool HFModelLoader::load_image_preprocessor_args(
+    const std::string& model_weights_path) {
+  // image preprocessor args
+  JsonReader image_preprocess_reader;
+  const std::string flat_file_path =
+      model_weights_path + "/preprocessor_config.json";
+  const std::string nested_file_path =
+      model_weights_path + "/processor_config.json";
+  bool parsed = false;
+  std::string used_file_path;
+  if (image_preprocess_reader.parse(flat_file_path)) {
+    parsed = true;
+    used_file_path = flat_file_path;
+  } else if (image_preprocess_reader.parse(nested_file_path)) {
+    // GLM-5.3-Flash ships a single ``processor_config.json`` whose image
+    // fields live under the ``image_processor`` sub-object. Resolve every key
+    // as ``image_processor.<key>`` first, then the flat top-level form, so
+    // legacy flat ``preprocessor_config.json`` files keep working.
+    parsed = true;
+    used_file_path = nested_file_path;
+  }
+  if (parsed) {
+    LOG(INFO) << "Success to parse image preprocess args file: "
+              << used_file_path;
+    const nlohmann::json root = image_preprocess_reader.data();
+    // Resolve a key against the nested ``image_processor`` sub-object first,
+    // then the flat top-level layout; returns nullptr if neither exists.
+    auto resolve_field = [&](const std::string& key) -> const nlohmann::json* {
+      if (auto* ptr =
+              JsonReader::resolve_path(root, "image_processor." + key)) {
+        return ptr;
+      }
+      return JsonReader::resolve_path(root, key);
+    };
+    auto field_int = [&](const std::string& key, int default_value) -> int {
+      const auto* ptr = resolve_field(key);
+      if (ptr != nullptr && !ptr->is_null() && !ptr->is_object()) {
+        return ptr->get<int>();
+      }
+      return default_value;
+    };
+    auto field_bool = [&](const std::string& key, bool default_value) -> bool {
+      const auto* ptr = resolve_field(key);
+      if (ptr != nullptr && !ptr->is_null() && !ptr->is_object()) {
+        return ptr->get<bool>();
+      }
+      return default_value;
+    };
+    auto field_double = [&](const std::string& key,
+                            double default_value) -> double {
+      const auto* ptr = resolve_field(key);
+      if (ptr != nullptr && !ptr->is_null() && !ptr->is_object()) {
+        return ptr->get<double>();
+      }
+      return default_value;
+    };
+    auto field_double_vec =
+        [&](const std::string& key) -> std::optional<std::vector<double>> {
+      const auto* ptr = resolve_field(key);
+      if (ptr != nullptr && ptr->is_array()) {
+        return ptr->get<std::vector<double>>();
+      }
+      return std::nullopt;
+    };
+
+    args_.mm_image_do_center_crop() = field_bool("do_center_crop", false);
+    args_.mm_image_crop_height_size() = field_int("crop_size.height", 335);
+    args_.mm_image_crop_width_size() = field_int("crop_size.width", 335);
+
+    args_.mm_image_do_resize() = field_bool("do_resize", false);
+    args_.mm_image_resize_shortest_edge() =
+        field_int("size.shortest_edge", 335);
+    args_.mm_image_resample() = field_int("resample", 335);
+
+    args_.mm_image_do_rescale() = field_bool("do_rescale", false);
+    args_.mm_image_rescale_factor() = field_double("rescale_factor", 0);
+
+    args_.mm_image_do_normalize() = field_bool("do_normalize", false);
+
+    if (auto v = field_double_vec("image_mean")) {
+      args_.mm_image_normalize_mean() = std::move(*v);
+    }
+    if (auto v = field_double_vec("image_std")) {
+      args_.mm_image_normalize_std() = std::move(*v);
+    }
+    if (auto v = field_double_vec("norm_mean")) {
+      args_.mm_image_normalize_mean() = std::move(*v);
+    }
+    if (auto v = field_double_vec("norm_std")) {
+      args_.mm_image_normalize_std() = std::move(*v);
+    }
+
+    args_.mm_image_shortest_edge() = field_int("size.shortest_edge", 0);
+    args_.mm_image_longest_edge() = field_int("size.longest_edge", 0);
+
+    args_.mm_image_min_pixels() = field_int("min_pixels", 0);
+    args_.mm_image_max_pixels() = field_int("max_pixels", 0);
+
+    // per-token resize budget (token units; multiplied by pixels_per_token
+    // inside the image processor). When both are > 0 the token-budget
+    // smart_resize is used, matching HF Glm5NextImageProcessor.
+    args_.mm_image_min_tokens() = field_int("min_image_tokens", 0);
+    args_.mm_image_max_tokens() = field_int("max_image_tokens", 0);
+
+    args_.mm_image_patch_size() = field_int("patch_size", 0);
+    args_.mm_image_temporal_patch_size() = field_int("temporal_patch_size", 0);
+    args_.mm_image_merge_size() = field_int("merge_size", 0);
+
+    args_.mm_image_feature_size() = field_int("image_feature_size", 0);
+    args_.mm_scale_resolution() = field_int("scale_resolution", 0);
+    args_.mm_slice_mode() = field_bool("slice_mode", false);
+    args_.mm_use_image_id() = field_bool("use_image_id", false);
+  }
+
+  return true;
+}
+
+bool HFModelLoader::load_video_preprocessor_args(
+    const std::string& model_weights_path) {
+  // video preprocessor args
+  JsonReader video_preprocess_reader;
+  const std::string flat_file_path =
+      model_weights_path + "/video_preprocessor_config.json";
+  const std::string nested_file_path =
+      model_weights_path + "/processor_config.json";
+  // Qwen3-Omni keeps video fields (video_max_pixels, ...) in the flat
+  // preprocessor_config.json instead of a dedicated video preprocessor file.
+  const std::string omni_file_path =
+      model_weights_path + "/preprocessor_config.json";
+  bool parsed = false;
+  std::string used_file_path;
+  if (video_preprocess_reader.parse(flat_file_path)) {
+    parsed = true;
+    used_file_path = flat_file_path;
+  } else if (video_preprocess_reader.parse(nested_file_path)) {
+    // GLM-5.3-Flash nests video fields under ``video_processor``.
+    parsed = true;
+    used_file_path = nested_file_path;
+  } else if (video_preprocess_reader.parse(omni_file_path)) {
+    parsed = true;
+    used_file_path = omni_file_path;
+  }
+  if (parsed) {
+    LOG(INFO) << "Success to parse video preprocess args file: "
+              << used_file_path;
+    const nlohmann::json root = video_preprocess_reader.data();
+    auto resolve_field = [&](const std::string& key) -> const nlohmann::json* {
+      if (auto* ptr =
+              JsonReader::resolve_path(root, "video_processor." + key)) {
+        return ptr;
+      }
+      return JsonReader::resolve_path(root, key);
+    };
+    auto field_int = [&](const std::string& key, int default_value) -> int {
+      const auto* ptr = resolve_field(key);
+      if (ptr != nullptr && !ptr->is_null() && !ptr->is_object()) {
+        return ptr->get<int>();
+      }
+      return default_value;
+    };
+    auto field_bool = [&](const std::string& key, bool default_value) -> bool {
+      const auto* ptr = resolve_field(key);
+      if (ptr != nullptr && !ptr->is_null() && !ptr->is_object()) {
+        return ptr->get<bool>();
+      }
+      return default_value;
+    };
+    auto field_double_vec =
+        [&](const std::string& key) -> std::optional<std::vector<double>> {
+      const auto* ptr = resolve_field(key);
+      if (ptr != nullptr && ptr->is_array()) {
+        return ptr->get<std::vector<double>>();
+      }
+      return std::nullopt;
+    };
+
+    args_.mm_video_shortest_edge() = field_int("size.shortest_edge", 0);
+    args_.mm_video_longest_edge() = field_int("size.longest_edge", 0);
+
+    if (auto v = field_double_vec("image_mean")) {
+      args_.mm_video_normalize_mean() = std::move(*v);
+    }
+    if (auto v = field_double_vec("image_std")) {
+      args_.mm_video_normalize_std() = std::move(*v);
+    }
+
+    args_.mm_video_patch_size() = field_int("patch_size", 0);
+    args_.mm_video_temporal_patch_size() = field_int("temporal_patch_size", 0);
+    args_.mm_video_merge_size() = field_int("merge_size", 0);
+    args_.mm_video_do_rescale() = field_bool("do_rescale", false);
+
+    // per-token resize budget for video (token units). When both are > 0
+    // the token-budget smart_resize is used.
+    args_.mm_video_min_tokens() = field_int("min_image_tokens", 0);
+    args_.mm_video_max_tokens() = field_int("max_image_tokens", 0);
+    if (const auto* fps = resolve_field("fps");
+        fps != nullptr && fps->is_number()) {
+      args_.mm_fps() = fps->get<double>();
+    }
+
+    // Qwen3-Omni per-frame pixel budget for video (pixel units).
+    args_.mm_video_max_pixels() = field_int("video_max_pixels", 0);
+  }
+
+  return true;
+}
+
+bool HFModelLoader::load_audio_preprocessor_args(
+    const std::string& model_weights_path) {
+  // audio preprocessor args
+  JsonReader audio_preprocess_reader;
+  const std::string flat_file_path =
+      model_weights_path + "/audio_preprocessor_config.json";
+  const std::string shared_file_path =
+      model_weights_path + "/preprocessor_config.json";
+  bool parsed = false;
+  std::string used_file_path;
+  if (audio_preprocess_reader.parse(flat_file_path)) {
+    parsed = true;
+    used_file_path = flat_file_path;
+  } else if (audio_preprocess_reader.parse(shared_file_path)) {
+    // The shared preprocessor_config.json usually belongs to the image /
+    // video frontend: accept it as an audio config only when it carries
+    // sampling_rate (mandatory in every audio feature-extractor config,
+    // never present in image/video processor configs).
+    if (audio_preprocess_reader.contains("sampling_rate")) {
+      parsed = true;
+      used_file_path = shared_file_path;
+    }
+  }
+  if (!parsed) {
+    return true;  // no audio config — text-only and image/video models
+                  // keep the defaults
+  }
+  LOG(INFO) << "Success to parse audio preprocess args file: "
+            << used_file_path;
+  // Respect a model registration's mel-bin default when the config omits both.
+  const int64_t registered_mel_bins =
+      args_.mm_audio_num_mel_bins() > 0 ? args_.mm_audio_num_mel_bins() : 80;
+  args_.mm_audio_num_mel_bins() = audio_preprocess_reader.value_or<int>(
+      std::vector<std::string>{"num_mel_bins", "feature_size"},
+      registered_mel_bins);
+  args_.mm_audio_max_frames() =
+      audio_preprocess_reader.value_or<int>("max_length", 3000);
+  // The model-args registration runs first; an absent key must not clobber it.
+  args_.mm_audio_downsample_rate() = audio_preprocess_reader.value_or<int>(
+      "downsample_rate", static_cast<int>(args_.mm_audio_downsample_rate()));
+  // The frontend enforces its 16k contract at construction.
+  args_.mm_audio_sampling_rate() =
+      audio_preprocess_reader.value_or<int>("sampling_rate", 16000);
+
+  const int64_t sampling_rate = args_.mm_audio_sampling_rate();
+  const double frame_length =
+      audio_preprocess_reader.value_or<double>("frame_length", 25.0);
+  const double frame_shift =
+      audio_preprocess_reader.value_or<double>("frame_shift", 10.0);
+  const bool in_samples = frame_length > 100 || frame_shift > 100;
+  args_.mm_audio_frame_length() =
+      in_samples ? static_cast<int64_t>(frame_length)
+                 : static_cast<int64_t>(frame_length * sampling_rate / 1000);
+  args_.mm_audio_frame_shift() =
+      in_samples ? static_cast<int64_t>(frame_shift)
+                 : static_cast<int64_t>(frame_shift * sampling_rate / 1000);
+
+  // CMVN vectors: an array-only optional, which value_or cannot express. The
+  // named copy keeps the resolve_path pointers alive (data() returns by value).
+  const nlohmann::json root = audio_preprocess_reader.data();
+  auto field_double_vec =
+      [&](const std::string& key) -> std::optional<std::vector<double>> {
+    const auto* ptr = JsonReader::resolve_path(root, key);
+    if (ptr != nullptr && ptr->is_array()) {
+      return ptr->get<std::vector<double>>();
+    }
+    return std::nullopt;
+  };
+
+  if (auto v = field_double_vec("means")) {
+    args_.mm_audio_cmvn_means() = std::move(*v);
+  }
+  if (auto v = field_double_vec("inverse_std_variences")) {
+    args_.mm_audio_cmvn_inverse_std() = std::move(*v);
+  }
+  // Qwen3-Omni whisper feature-extraction params (same
+  // preprocessor_config.json family).
+  // Use the model's num_mel_bins; front-end mel rows must match the conv width.
+  const int64_t registered_feature_size =
+      args_.mm_audio_feature_size() > 0 ? args_.mm_audio_feature_size() : 80;
+  args_.mm_audio_feature_size() = audio_preprocess_reader.value_or<int64_t>(
+      std::vector<std::string>{"num_mel_bins", "feature_size"},
+      registered_feature_size);
+
+  args_.mm_audio_hop_length() =
+      audio_preprocess_reader.value_or<int64_t>("hop_length", 160);
+
+  // Keep a pinned chunk length (JoyTalker: 30s); else fall back to 300s.
+  const int64_t registered_chunk_length = args_.mm_audio_chunk_length();
+  args_.mm_audio_chunk_length() = audio_preprocess_reader.value_or<int64_t>(
+      "chunk_length",
+      registered_chunk_length > 0 ? registered_chunk_length : 300);
+
+  args_.mm_audio_n_fft() =
+      audio_preprocess_reader.value_or<int64_t>("n_fft", 400);
+
+  args_.mm_audio_padding_value() =
+      audio_preprocess_reader.value_or<double>("padding_value", 0.0);
+
+  args_.mm_audio_dither() =
+      audio_preprocess_reader.value_or<double>("dither", 0.0);
+
+  args_.mm_audio_return_attention_mask() =
+      audio_preprocess_reader.value_or<bool>(
+          "return_attention_mask",
+          static_cast<bool>(args_.mm_audio_return_attention_mask()));
+
+  return true;
+}
+
+}  // namespace xllm

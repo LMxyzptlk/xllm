@@ -1,0 +1,1389 @@
+import argparse
+import glob
+import importlib.util
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from setuptools import Command, Extension, find_namespace_packages, setup
+from setuptools.command.build_ext import build_ext
+from setuptools.command.install import install
+
+try:
+    from setuptools.command.bdist_wheel import bdist_wheel
+except ModuleNotFoundError:
+    from wheel.bdist_wheel import bdist_wheel
+
+from scripts.build_support.env import (
+    get_cxx_abi,
+    get_torch_root_path,
+    set_cuda_envs,
+    set_dcu_envs,
+    set_ilu_envs,
+    set_maca_envs,
+    set_mlu_envs,
+    set_musa_envs,
+    set_npu_envs,
+)
+from scripts.build_support.release_pack import collect_xllm_release_pack, strip_release_debug_symbols
+from scripts.build_support.testing import prepare_test_environment
+from scripts.build_support.utils import (
+    check_and_install_pre_commit,
+    get_ascend_platform,
+    get_base_dir,
+    get_cmake_dir,
+    get_cpu_arch,
+    get_device_type,
+    get_python_version,
+    get_torch_cmake_prefix_path,
+    get_torch_version,
+    get_version,
+    pre_build,
+    read_readme,
+)
+from scripts.logger import logger
+
+# ---------------------------------------------------------------------------
+# Build-time guard: keep fla_npu's embedded OPP out of the xllm_ops compile.
+#
+# The image's fla_npu wheel ships an embedded OPP whose CausalConv1d exposes
+# 12 inputs while xllm_ops' CausalConv1d has 8; when opc compiles xllm_ops it
+# merges both into its op store and rejects xllm_ops' param json ("invalid
+# input nums[8], which should be equal to input nums[12]").
+#
+# fla_npu registers that OPP when its AscendC op_api is first loaded,
+# prepending both the OPP root (<site-packages>/fla_npu/opp) and the vendor
+# dir (<site-packages>/fla_npu/opp/vendors/fla_npu_transformer) to
+# ASCEND_CUSTOM_OPP_PATH. Strip every inherited entry under that OPP root so
+# build children (cmake/ninja/opc) compile xllm_ops against a clean op store.
+# FLA_NPU_DISABLE_PTH=1 additionally covers wheels that register through a
+# .pth interpreter-startup hook. Runtime is unaffected: xllm registers
+# fla_npu's OPP in xllm.cpp init_npu_python_runtime() before aclInit (see
+# xllm/python/_npu_bootstrap.py), and build artifacts carry no build-time
+# environment.
+# ---------------------------------------------------------------------------
+os.environ["FLA_NPU_DISABLE_PTH"] = "1"
+
+
+def _fla_npu_embedded_opp_root() -> str | None:
+    """Return fla_npu's embedded OPP root dir, or None if the wheel is absent."""
+    try:
+        spec = importlib.util.find_spec("fla_npu")
+    except (ImportError, ValueError):
+        return None
+    if spec is None or not spec.origin:
+        return None
+    opp_root = os.path.join(os.path.dirname(os.path.realpath(spec.origin)), "opp")
+    return opp_root if os.path.isdir(opp_root) else None
+
+
+def _is_within(path: str, ancestor: str) -> bool:
+    """Return True if path equals ancestor or lives underneath it."""
+    return path == ancestor or path.startswith(ancestor + os.sep)
+
+
+def _strip_fla_npu_embedded_opp_from_path() -> None:
+    """Remove fla_npu's embedded OPP dirs from ASCEND_CUSTOM_OPP_PATH.
+
+    fla_npu prepends both the OPP root (<pkg>/opp) and the vendor dir
+    (<pkg>/opp/vendors/<vendor>) to ASCEND_CUSTOM_OPP_PATH, so entries are
+    matched by realpath containment under the OPP root instead of a substring
+    that only fits the vendor dir.
+    """
+    opp_path = os.environ.get("ASCEND_CUSTOM_OPP_PATH", "")
+    if not opp_path:
+        return
+    opp_root = _fla_npu_embedded_opp_root()
+    if opp_root is None:
+        return
+    entries = [entry for entry in opp_path.split(os.pathsep) if entry]
+    kept = [entry for entry in entries if not _is_within(os.path.realpath(entry), opp_root)]
+    if len(kept) != len(entries):
+        if kept:
+            os.environ["ASCEND_CUSTOM_OPP_PATH"] = os.pathsep.join(kept)
+        else:
+            os.environ.pop("ASCEND_CUSTOM_OPP_PATH", None)
+        logger.info(
+            "Removed %d fla_npu embedded OPP dir(s) from ASCEND_CUSTOM_OPP_PATH for the build (FLA_NPU_DISABLE_PTH=1).",
+            len(entries) - len(kept),
+        )
+    else:
+        logger.warning(
+            "ASCEND_CUSTOM_OPP_PATH=%r has no entry under fla_npu's embedded OPP root %s; leaving it untouched for the build.",
+            opp_path,
+            opp_root,
+        )
+
+
+_strip_fla_npu_embedded_opp_from_path()
+
+BUILD_TEST_FILE: bool = True
+BUILD_EXPORT: bool = True
+
+
+def _maybe_compile_tilelang_kernels(device: str, jobs: int | str | None = None) -> None:
+    if device != "npu":
+        return
+    target_platform = get_ascend_platform()
+
+    output_root = os.path.join(get_cmake_dir(), "xllm", "compiler", "tilelang")
+    os.makedirs(output_root, exist_ok=True)
+
+    env = os.environ.copy()
+    base_dir = get_base_dir()
+
+    fast_cache_path = os.path.join(base_dir, "xllm", "compiler", "tilelang", "targets", "ascend", "fast_cache.py")
+    spec = importlib.util.spec_from_file_location("_xllm_tilelang_fast_cache", fast_cache_path)
+    if spec is not None and spec.loader is not None:
+        fast_cache_mod = importlib.util.module_from_spec(spec)
+        sys.modules["_xllm_tilelang_fast_cache"] = fast_cache_mod
+        spec.loader.exec_module(fast_cache_mod)
+        hit, fp = fast_cache_mod.try_fast_restore_tilelang(
+            repo_root=Path(base_dir),
+            output_root=Path(output_root),
+            device=target_platform,
+        )
+        if hit:
+            logger.info("TileLang Ascend kernels restored from fast cache (%s)", fp[:12])
+            return
+
+    cmd = [
+        sys.executable,
+        os.path.join(base_dir, "xllm", "compiler", "tilelang_launcher.py"),
+        "compile-kernels",
+        "--target",
+        "ascend",
+        "--output-root",
+        output_root,
+        "--device",
+        target_platform,
+    ]
+    if jobs is not None:
+        cmd.extend(["--jobs", str(jobs)])
+    logger.info("compiling TileLang kernels via source-tree launcher")
+    subprocess.check_call(cmd, cwd=base_dir, env=env)
+
+
+def _stage_python_kernel_package(py_pkg_src: str, py_pkg_dst: str, device: str) -> None:
+    """Stage the device's kernel package, leaving its peers out of the wheel.
+
+    ``xllm/python/`` holds one peer package per hardware platform
+    (``kernels_cuda``, ``kernels_npu``, ...). The peers share no code, never
+    import each other, and own their public APIs independently.
+    ``xllm.python.initialize_runtime()`` binds the one matching the active
+    platform as ``xllm.python.kernels``, so only that package has to reach the
+    wheel.
+
+    The Python model executor covers fewer platforms than ``--device`` does, so
+    a device without a peer package is not a build error: the rest of
+    ``xllm.python`` still ships, and runtime initialization rejects the
+    platform only once the Python executor is selected.
+    """
+    source = os.path.join(py_pkg_src, f"kernels_{device}")
+    if not os.path.isdir(source):
+        available = sorted(
+            name[len("kernels_") :]
+            for name in os.listdir(py_pkg_src)
+            if name.startswith("kernels_") and os.path.isdir(os.path.join(py_pkg_src, name))
+        )
+        logger.info(
+            f"No Python kernel package for --device {device}; the Python model "
+            f"executor stays unavailable in this wheel (packages exist for "
+            f"{', '.join(available)}). To support it, add "
+            f"xllm/python/kernels_{device}/ with the APIs required by that "
+            "platform's supported models."
+        )
+        return
+    shutil.copytree(
+        source,
+        os.path.join(py_pkg_dst, f"kernels_{device}"),
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+
+
+def _stage_python_v2_package(base_dir: str, extdir: str, device: str) -> None:
+    """Ship shared execution contracts and only the selected platform implementation."""
+    source = os.path.join(base_dir, "xllm", "python_v2")
+    destination = os.path.join(extdir, "python_v2")
+    if os.path.isdir(destination):
+        shutil.rmtree(destination)
+    platform_source = os.path.join(source, "platforms", device)
+    if not os.path.isfile(os.path.join(platform_source, "runtime.py")):
+        return
+    shutil.copytree(source, destination, ignore=shutil.ignore_patterns("platforms", "__pycache__", "*.pyc"))
+    platforms = os.path.join(destination, "platforms")
+    os.makedirs(platforms)
+    shutil.copy2(os.path.join(source, "platforms", "__init__.py"), platforms)
+    shutil.copytree(
+        platform_source, os.path.join(platforms, device), ignore=shutil.ignore_patterns("__pycache__", "*.pyc")
+    )
+
+
+def _stage_triton_npu_runtime_binaries(base_dir: str, extdir: str, device: str) -> None:
+    if device != "npu":
+        return
+
+    env_path = os.environ.get("TRITON_BINARY_PATH")
+    if env_path and os.path.isdir(env_path):
+        source_dir = env_path
+    else:
+        source_dir = os.path.join(
+            get_cmake_dir(),
+            "third_party",
+            "torch_npu_ops",
+            "triton_npu",
+            "binary",
+        )
+
+    if not os.path.isdir(source_dir):
+        raise RuntimeError(
+            f"Triton NPU binary directory does not exist: {source_dir}\n"
+            "Hint: Ensure the CMake build completed successfully, or set "
+            "TRITON_BINARY_PATH to a directory containing pre-built binaries."
+        )
+
+    dest_dir = os.path.join(extdir, "triton_npu", "binary")
+    if os.path.isdir(dest_dir):
+        shutil.rmtree(dest_dir)
+    os.makedirs(dest_dir, exist_ok=True)
+
+    copied_count = 0
+    for item in sorted(os.listdir(source_dir)):
+        if not item.endswith((".npubin", ".json")):
+            continue
+        source_path = os.path.join(source_dir, item)
+        if not os.path.isfile(source_path):
+            continue
+        shutil.copy2(source_path, os.path.join(dest_dir, item))
+        copied_count += 1
+
+    if copied_count == 0:
+        raise RuntimeError(f"No Triton NPU runtime binaries were found under: {source_dir}")
+    logger.info(f"Staged {copied_count} Triton NPU runtime asset(s) into {dest_dir}")
+
+
+def _stage_mlu_triton_kernels(base_dir: str, extdir: str, device: str) -> None:
+    if device != "mlu":
+        return
+
+    source_dir = os.path.join(base_dir, "xllm", "core", "kernels", "mlu", "triton_kernel")
+    if not os.path.isdir(source_dir):
+        raise RuntimeError(
+            f"MLU triton_kernel directory does not exist: {source_dir}\n"
+            "Hint: Ensure the source tree is intact (xllm/core/kernels/mlu/"
+            "triton_kernel must contain the JIT kernel .py files)."
+        )
+
+    # extdir already points at the installed ``xllm`` package dir (it is the
+    # dirname of ``get_ext_fullpath("xllm/")`` and ends in ".../xllm"), so the
+    # kernel package lands directly under it as ``xllm.core.kernels.mlu.
+    # triton_kernel.<name>`` (including nested kernel packages). Do NOT add
+    # another ``xllm`` segment here -- the CMake ``xllm`` product is written
+    # into extdir itself as a *file*, and ``extdir/xllm`` would collide with it
+    # (NotADirectoryError).
+    dest_dir = os.path.join(extdir, "core", "kernels", "mlu", "triton_kernel")
+    if os.path.isdir(dest_dir):
+        shutil.rmtree(dest_dir)
+    os.makedirs(dest_dir, exist_ok=True)
+
+    copied_count = 0
+    for source_path in sorted(glob.glob(os.path.join(source_dir, "**", "*.py"), recursive=True)):
+        if not os.path.isfile(source_path):
+            continue
+        dest_path = os.path.join(dest_dir, os.path.relpath(source_path, source_dir))
+        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+        shutil.copy2(source_path, dest_path)
+        copied_count += 1
+
+    if copied_count == 0:
+        raise RuntimeError(f"No MLU triton kernel .py files were found under: {source_dir}")
+    logger.info(f"Staged {copied_count} MLU triton kernel(s) into {dest_dir}")
+
+
+def _stage_mlu_bangc_runtime(base_dir: str, extdir: str, device: str) -> None:
+    """Package the in-tree BangC library and its ordinary torch.ops loader."""
+    if device != "mlu":
+        return
+
+    library = os.path.join(extdir, "libxllm_mlu_ops.so")
+    if not os.path.isfile(library):
+        raise RuntimeError(
+            f"The xllm_mlu_ops CMake target did not produce {library}. "
+            "Build the in-tree BangC sources with --device mlu."
+        )
+    source_init = os.path.join(base_dir, "xllm", "core", "kernels", "mlu", "bangc", "__init__.py")
+    if not os.path.isfile(source_init):
+        raise RuntimeError(f"The BangC runtime loader is missing: {source_init}")
+    package_dir = os.path.join(extdir, "core", "kernels", "mlu", "bangc")
+    os.makedirs(package_dir, exist_ok=True)
+    shutil.copy2(source_init, os.path.join(package_dir, "__init__.py"))
+    marker = (
+        "# Copyright 2026 The xLLM Authors. All Rights Reserved.\n"
+        '# Licensed under the Apache License, Version 2.0 (the "License").\n'
+        '"""xllm internal package marker."""\n'
+    )
+    for parts in [("core",), ("core", "kernels"), ("core", "kernels", "mlu")]:
+        init_path = os.path.join(extdir, *parts, "__init__.py")
+        if not os.path.exists(init_path):
+            with open(init_path, "w", encoding="utf-8") as output:
+                output.write(marker)
+    logger.info("Staged BangC loader and in-tree library: %s", library)
+
+
+def _stage_musa_runtime(extdir: str, server_output_dir: str, device: str) -> None:
+    """Copy the CMake-built MATE runtime beside the staged executable."""
+    if device != "musa":
+        return
+
+    source_dir = os.path.join(extdir, "musa_ops")
+    for name in ("manifest.json", ".bundle-id"):
+        if not os.path.isfile(os.path.join(source_dir, name)):
+            raise RuntimeError(f"The musa_aot_ops CMake target did not produce {source_dir}/{name}")
+    dest_dir = os.path.join(server_output_dir, "musa_ops")
+    if os.path.isdir(dest_dir):
+        shutil.rmtree(dest_dir)
+    shutil.copytree(source_dir, dest_dir, ignore=shutil.ignore_patterns(".build.lock", "*.tmp"))
+    logger.info("Staged CMake-built MUSA runtime: %s", dest_dir)
+
+
+def _stage_triton_jit_scripts(base_dir: str, extdir: str) -> None:
+    """Stage the triton_jit compile script as an importable package module.
+
+    triton_compile.py drives JIT compilation and signature dumps from C++ via a
+    direct ``import`` in the embedded interpreter
+    (``xllm.core.triton_jit.scripts.triton_compile``). Shipping it inside the
+    installed xllm package -- instead of baking a build-tree ``__FILE__`` path
+    -- keeps the script resolvable after ``pip install``.
+    """
+    source_dir = os.path.join(base_dir, "xllm", "core", "triton_jit", "scripts")
+    source_script = os.path.join(source_dir, "triton_compile.py")
+    if not os.path.isfile(source_script):
+        raise RuntimeError(
+            f"triton_jit compile script does not exist: {source_script}\n"
+            "Hint: Ensure the source tree is intact (xllm/core/triton_jit/"
+            "scripts/triton_compile.py must exist)."
+        )
+
+    # Only the script ships; the C++ sources (src/, include/) stay out of the
+    # wheel. __init__.py files make xllm.core.triton_jit.scripts.triton_compile
+    # importable. Create-if-missing so we never overwrite a packaged xllm
+    # __init__.py or a source-tree file.
+    # extdir already points at the installed ``xllm`` package dir, so the
+    # scripts package lands directly under it. Do NOT add another ``xllm``
+    # segment (see _stage_mlu_triton_kernels for the collision rationale).
+    dest_dir = os.path.join(extdir, "core", "triton_jit", "scripts")
+    os.makedirs(dest_dir, exist_ok=True)
+    shutil.copy2(source_script, os.path.join(dest_dir, "triton_compile.py"))
+
+    pkg_init = (
+        "# Copyright 2026 The xLLM Authors. All Rights Reserved.\n"
+        '# Licensed under the Apache License, Version 2.0 (the "License").\n'
+        "# See LICENSE for details.\n"
+        '"""xllm internal package marker."""\n'
+    )
+    for pkg_dir in (
+        os.path.join(extdir, "core"),
+        os.path.join(extdir, "core", "triton_jit"),
+        dest_dir,
+    ):
+        os.makedirs(pkg_dir, exist_ok=True)
+        init_path = os.path.join(pkg_dir, "__init__.py")
+        if not os.path.exists(init_path):
+            with open(init_path, "w", encoding="utf-8") as f:
+                f.write(pkg_init)
+
+    logger.info(f"Staged triton_jit compile script into {dest_dir}")
+
+
+def _get_cmake_library(cmake_dir: str, variable: str, fallback_variable: str | None = None) -> str:
+    cache_path = os.path.join(cmake_dir, "CMakeCache.txt")
+    try:
+        with open(cache_path, encoding="utf-8") as cache_file:
+            cache_lines = cache_file.readlines()
+    except OSError as error:
+        raise RuntimeError(f"Failed to read CMake cache {cache_path}: {error}") from error
+
+    for candidate in (variable, fallback_variable):
+        if candidate is None:
+            continue
+        prefix = f"{candidate}:FILEPATH="
+        for line in cache_lines:
+            if line.startswith(prefix):
+                library = line[len(prefix) :].strip()
+                if library and not library.endswith("-NOTFOUND"):
+                    return library
+                # A present but unresolved current key must not use a stale
+                # library left under the legacy key by an earlier build.
+                raise RuntimeError(f"CMake did not resolve {candidate} in {cache_path}")
+
+    raise RuntimeError(f"CMake did not resolve {variable} in {cache_path}")
+
+
+def _stage_mooncake_runtime_binaries(cmake_dir: str, extdir: str) -> None:
+    """Stage Mooncake's non-system runtime libraries into the wheel.
+
+    Mooncake Store links liburing when it is available during configuration.
+    The dependency installer makes it available in wheel builds, so the wheel
+    must carry its soname for deployment on images without liburing installed.
+    The binaries' ``$ORIGIN`` rpath resolves these copies beside them.
+    """
+    uring_library = _get_cmake_library(cmake_dir, "MOONCAKE_LIBURING_LIBRARY", "URING_LIB")
+    resolved_uring_library = os.path.realpath(uring_library)
+    if not os.path.isfile(resolved_uring_library):
+        raise RuntimeError(f"Mooncake runtime library was not found: {resolved_uring_library}")
+    try:
+        dynamic_section = subprocess.run(
+            ["readelf", "-d", resolved_uring_library],
+            check=True,
+            capture_output=True,
+            text=True,
+            env={**os.environ, "LC_ALL": "C"},
+        ).stdout
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise RuntimeError(f"Failed to inspect Mooncake runtime ELF: {resolved_uring_library}") from error
+    soname_match = re.search(r"\(SONAME\)\s+Library soname: \[([^]]+)\]", dynamic_section)
+    resolved_soname = soname_match.group(1) if soname_match else ""
+    if resolved_soname != "liburing.so.2":
+        raise RuntimeError(
+            f"Mooncake requires DT_SONAME liburing.so.2, but CMake resolved "
+            f"{uring_library} with SONAME {resolved_soname or '<absent>'}"
+        )
+
+    libraries = {
+        "libasio.so": os.path.join(cmake_dir, "mooncake-common", "libasio.so"),
+        "liburing.so.2": resolved_uring_library,
+    }
+    for soname, source in libraries.items():
+        if not os.path.isfile(source):
+            raise RuntimeError(f"Mooncake runtime library was not found: {source}")
+        shutil.copy2(source, os.path.join(extdir, soname))
+        logger.info(f"Staged Mooncake runtime library {soname} into extdir")
+
+
+def _stage_auto_tuning_config(base_dir: str, extdir: str) -> None:
+    """Stage the per-model-type auto-tuning profiles into the wheel.
+
+    ``xllm/auto_config`` ships one ``<model_type>.json`` base config plus one
+    ``<model_type>.py`` tuning module per supported model type. The launcher
+    (``xllm/launch_server.py``) resolves this directory relative to its own
+    location, so it must land under the installed ``xllm`` package as
+    ``xllm/auto_config``. ``extdir`` already points at that package dir; do NOT
+    add another ``xllm`` segment (see ``_stage_mlu_triton_kernels`` for the
+    collision rationale).
+    """
+    source_dir = os.path.join(base_dir, "xllm", "auto_config")
+    if not os.path.isdir(source_dir):
+        raise RuntimeError(
+            f"auto-tuning config directory does not exist: {source_dir}\n"
+            "Hint: Ensure the source tree is intact (xllm/auto_config must exist)."
+        )
+
+    dest_dir = os.path.join(extdir, "auto_config")
+    if os.path.isdir(dest_dir):
+        shutil.rmtree(dest_dir)
+    shutil.copytree(
+        source_dir,
+        dest_dir,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+
+    logger.info(f"Staged auto-tuning config into {dest_dir}")
+
+
+class CMakeExtension(Extension):
+    def __init__(self, name: str, path: str, sourcedir: str = "") -> None:
+        super().__init__(name, sources=[])
+        self.sourcedir = os.path.realpath(os.path.abspath(sourcedir))
+        self.path = path
+
+
+class ExtBuild(build_ext):
+    user_options = build_ext.user_options + [
+        ("base-dir=", None, "base directory of xLLM project"),
+        ("device=", None, "target device type (npu or mlu or cuda or ilu or musa or maca)"),
+        ("arch=", None, "target arch type (x86 or arm)"),
+        ("generate-so=", None, "generate so or binary"),
+        ("tilelang-jobs=", None, "maximum parallel TileLang compile workers"),
+    ]
+
+    def initialize_options(self) -> None:
+        build_ext.initialize_options(self)
+        self.base_dir = get_base_dir()
+        self.device: str | None = None
+        self.arch: str | None = None
+        self.generate_so: bool = False
+        self.tilelang_jobs: int | str | None = None
+
+    def finalize_options(self) -> None:
+        build_ext.finalize_options(self)
+
+    def run(self) -> None:
+        # check if cmake is installed
+        try:
+            out: bytes = subprocess.check_output(["cmake", "--version"])
+        except OSError:
+            raise RuntimeError(
+                "CMake must be installed to build the following extensions: "
+                + ", ".join(e.name for e in self.extensions)
+            )
+            exit(1)
+
+        match = re.search(r"version\s*(?P<major>\d+)\.(?P<minor>\d+)([\d.]+)?", out.decode())
+        if match is None:
+            raise RuntimeError(f"Failed to parse CMake version from: {out!r}")
+        cmake_major, cmake_minor = int(match.group("major")), int(match.group("minor"))
+        if (cmake_major, cmake_minor) < (3, 18):
+            raise RuntimeError("CMake >= 3.18.0 is required")
+
+        try:
+            # build extensions
+            for ext in self.extensions:
+                self.build_extension(ext)
+        except Exception:
+            logger.exception("Build failed.")
+            exit(1)
+
+    def build_extension(self, ext: CMakeExtension) -> None:
+        ninja_dir = shutil.which("ninja")
+        # the output dir for the extension
+        extdir: str = os.path.abspath(os.path.dirname(self.get_ext_fullpath(ext.path)))
+
+        # create build directory
+        os.makedirs(self.build_temp, exist_ok=True)
+
+        # Using this requires trailing slash for auto-detection & inclusion of
+        # auxiliary "native" libs
+
+        debug: int = int(os.environ.get("DEBUG", 0)) if self.debug is None else int(self.debug)
+        build_type: str = "Debug" if debug else "Release"
+
+        default_jobs = os.cpu_count() or 1
+        max_jobs: str = os.getenv("MAX_JOBS", str(default_jobs))
+        max_jobs_int: int = int(max_jobs)
+
+        # Limit archive (ar/ranlib) concurrency to avoid file locking conflicts.
+        # The ar tool requires exclusive access to archive files (.a files) when
+        # creating or updating static libraries. When multiple ar processes attempt
+        # to modify the same archive file simultaneously, they compete for file locks,
+        # which can cause deadlocks and hang the build process.
+        archive_jobs: int = min(8, max(1, max_jobs_int // 4))
+
+        if self.device is None:
+            raise ValueError("Please set --device to npu, mlu, cuda, dcu, ilu or musa.")
+        if self.arch is None:
+            raise ValueError("Please set --arch to x86 or arm.")
+
+        cmake_args: list[str] = [
+            "-G",
+            "Ninja",
+            f"-DCMAKE_MAKE_PROGRAM={ninja_dir}",
+            f"-DCMAKE_LIBRARY_OUTPUT_DIRECTORY={extdir}",
+            f"-DCMAKE_RUNTIME_OUTPUT_DIRECTORY={extdir}",
+            "-DUSE_CCACHE=ON",
+            f"-DPython_EXECUTABLE:FILEPATH={sys.executable}",
+            f"-DCMAKE_BUILD_TYPE={build_type}",
+            "-DBUILD_SHARED_LIBS=OFF",
+            f"-DDEVICE_TYPE=USE_{self.device.upper()}",
+            f"-DDEVICE_ARCH={self.arch.upper()}",
+            "-DUSE_ETCD=ON",
+            "-DSTORE_USE_ETCD=ON",
+            f"-DXLLM_ATB_LAYERS_SOURCE_DIR={os.path.join(self.base_dir, 'third_party', 'xllm_atb_layers')}",
+            f"-DCMAKE_JOB_POOLS=archive={archive_jobs}",
+        ]
+        if self.device != "maca":
+            cmake_args += ["-DUSE_CCACHE=ON"]
+
+        if self.device == "npu":
+            # Build the XGrammar constraint backend for NPU targets.
+            cmake_args += ["-DUSE_NPU=ON", "-DUSE_XGRAMMAR=ON"]
+            set_npu_envs()
+            _maybe_compile_tilelang_kernels(self.device, self.tilelang_jobs)
+        elif self.device == "mlu":
+            cmake_args += ["-DUSE_MLU=ON", "-DUSE_XGRAMMAR=ON"]
+            bangc_arch = os.environ.get("XLLM_MLU_ARCHITECTURES") or "mtp_592"
+            cmake_args += [f"-DXLLM_MLU_ARCHITECTURES={bangc_arch}"]
+            set_mlu_envs()
+        elif self.device == "musa":
+            torch_cuda_architectures = os.getenv("TORCH_CUDA_ARCH_LIST")
+            if not torch_cuda_architectures:
+                torch_cuda_architectures = "9.0"
+            cmake_args += [
+                "-DUSE_MUSA=ON",
+                f"-DTORCH_CUDA_ARCH_LIST={torch_cuda_architectures}",
+                "-DCMAKE_CUDA_ARCHITECTURES=90",
+                "-DBUILD_TESTING=OFF",
+                f"-DXLLM_MUSA_AOT_JOBS={os.getenv('XLLM_MUSA_AOT_JOBS', max_jobs)}",
+            ]
+            set_musa_envs()
+            global BUILD_TEST_FILE
+            BUILD_TEST_FILE = False
+        elif self.device == "cuda":
+            # Let CMake choose a compiler-compatible default when the caller
+            # does not provide an explicit architecture list.
+            torch_cuda_architectures = os.getenv("TORCH_CUDA_ARCH_LIST", "")
+            cmake_args += ["-DUSE_CUDA=ON", f"-DTORCH_CUDA_ARCH_LIST={torch_cuda_architectures}"]
+            set_cuda_envs()
+
+        elif self.device == "dcu":
+            import torch
+
+            if getattr(torch.version, "hip", None):
+                dcu_arch = os.getenv("PYTORCH_ROCM_ARCH") or os.getenv("CMAKE_HIP_ARCHITECTURES")
+                torch_root = get_torch_root_path()
+                if not torch_root:
+                    raise RuntimeError("Unable to locate PyTorch package directory.")
+                cmake_args += [
+                    "-DUSE_DCU=ON",
+                    f"-DROCM_PATH={os.getenv('DCU_PATH', '/opt/dtk')}",
+                    f"-DTORCH_CMAKE_PREFIX={get_torch_cmake_prefix_path()}",
+                    f"-DTORCH_PKG_DIR={torch_root}",
+                ]
+                if dcu_arch:
+                    cmake_args += [f"-DCMAKE_HIP_ARCHITECTURES={dcu_arch}"]
+
+                set_dcu_envs()
+
+                # Pass FLASH_ATTENTION_LIB to CMake so the DCU layers can
+                # link against libflash_attention.so (prefix prefill/decode).
+                flash_attn_lib = os.getenv("FLASH_ATTENTION_LIB")
+                if flash_attn_lib:
+                    cmake_args += [f"-DFLASH_ATTENTION_LIB={flash_attn_lib}"]
+
+                flash_mla_lib = os.getenv("FLASH_MLA_LIB")
+                if flash_mla_lib:
+                    cmake_args += [f"-DFLASH_MLA_LIB={flash_mla_lib}"]
+
+                aiter_cpp_api_lib = os.getenv("AITER_CPP_API_LIB")
+                if aiter_cpp_api_lib:
+                    cmake_args += [f"-DAITER_CPP_API_LIB={aiter_cpp_api_lib}"]
+
+                aiter_moe_c_kernel_lib = os.getenv("AITER_MOE_C_KERNEL_LIB")
+                if aiter_moe_c_kernel_lib:
+                    cmake_args += [f"-DAITER_MOE_C_KERNEL_LIB={aiter_moe_c_kernel_lib}"]
+            else:
+                raise RuntimeError(
+                    "DCU build requires a HIP/ROCm PyTorch environment. "
+                    "Please install a PyTorch build with torch.version.hip set, "
+                    "or choose a different --device."
+                )
+        elif self.device == "maca":
+            torch_cuda_architectures = os.getenv("TORCH_CUDA_ARCH_LIST")
+            if not torch_cuda_architectures:
+                torch_cuda_architectures = "8.0 8.6+PTX"
+            cmake_args += [
+                "-DUSE_CUDA=ON",
+                "-DUSE_MACA=ON",
+                "-DCMAKE_CUDA_STANDARD=17",
+                "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
+                f"-DTORCH_CUDA_ARCH_LIST={torch_cuda_architectures}",
+            ]
+            set_maca_envs()
+        elif self.device == "ilu":
+            cmake_args += ["-DUSE_ILU=ON"]
+            set_ilu_envs()
+        else:
+            raise ValueError("Please set --device to npu, mlu, cuda, dcu, ilu, musa or maca.")
+
+        product: str = "xllm"
+        if self.generate_so:
+            product = "libxllm.so"
+            cmake_args += ["-DGENERATE_SO=ON"]
+        else:
+            cmake_args += ["-DGENERATE_SO=OFF"]
+
+        # Adding CMake arguments set as environment variable
+        # (needed e.g. to build for ARM OSx on conda-forge)
+        if "CMAKE_ARGS" in os.environ:
+            cmake_args += [item for item in os.environ["CMAKE_ARGS"].split(" ") if item]
+
+        # check if torch binary is built with cxx11 abi
+        if get_cxx_abi():
+            cmake_args += ["-DUSE_CXX11_ABI=ON", "-D_GLIBCXX_USE_CXX11_ABI=1"]
+        else:
+            cmake_args += ["-DUSE_CXX11_ABI=OFF", "-D_GLIBCXX_USE_CXX11_ABI=0"]
+
+        build_args = ["--config", build_type]
+        build_args += ["-j" + max_jobs]
+
+        env: dict[str, str] = os.environ.copy()
+        env["VCPKG_MAX_CONCURRENCY"] = str(max_jobs)
+        env.setdefault("GOPROXY", "https://goproxy.cn,https://goproxy.io,direct")
+        logger.info(f"CMake Args: {cmake_args}")
+        logger.info(f"Env: {env}")
+
+        self.build_cmake_targets(ext, cmake_args, build_args, env, extdir, product)
+
+    def build_cmake_targets(
+        self,
+        ext: CMakeExtension,
+        cmake_args: list[str],
+        build_args: list[str],
+        env: dict[str, str],
+        extdir: str,
+        product: str,
+    ) -> None:
+        """Build CMake targets"""
+        cmake_dir = get_cmake_dir()
+        cmake_cmd = "cmake_maca" if self.device == "maca" else "cmake"
+        subprocess.check_call([cmake_cmd, self.base_dir] + cmake_args, cwd=cmake_dir, env=env)
+
+        base_build_args = build_args
+        # Build every native executable shipped in the wheel so stale Mooncake
+        # binaries cannot be reused from a previous build directory.
+        build_targets = [ext.name, "mooncake_master", "mooncake_client", "stage_mooncake_etcd_runtime"]
+        if self.device == "mlu":
+            build_targets.append("xllm_mlu_ops")
+        build_args += ["--target", *build_targets]
+        subprocess.check_call([cmake_cmd, "--build", ".", "--verbose"] + build_args, cwd=cmake_dir, env=env)
+
+        server_output_dir = os.path.join(os.path.dirname(cmake_dir), "xllm/core/server/")
+        os.makedirs(server_output_dir, exist_ok=True)
+        shutil.copy(
+            os.path.join(extdir, product),
+            server_output_dir,
+        )
+        _stage_mlu_bangc_runtime(self.base_dir, extdir, self.device)
+        _stage_musa_runtime(extdir, server_output_dir, self.device)
+        if self.device == "mlu":
+            shutil.copy2(os.path.join(extdir, "libxllm_mlu_ops.so"), server_output_dir)
+        etcd_wrapper = os.path.join(extdir, "libetcd_wrapper.so")
+        if not os.path.isfile(etcd_wrapper):
+            raise RuntimeError(f"Mooncake etcd runtime library was not staged: {etcd_wrapper}")
+        shutil.copy(etcd_wrapper, server_output_dir)
+
+        # Stage the Python model-executor package into the wheel as the
+        # ``xllm.python`` subpackage (xllm/python/...). The installed ``xllm``
+        # package is a regular package, so ``import xllm.python`` resolves
+        # straight from site-packages with no sys.path manipulation;
+        # --python_model_path / XLLM_PYTHON_MODEL_PATH only overrides the
+        # directory containing the ``xllm`` package (e.g. source-tree runs).
+        # The per-platform ``kernels_*`` packages are excluded here so that only
+        # the one matching --device is staged right after.
+        py_pkg_src = os.path.join(self.base_dir, "xllm", "python")
+        if os.path.isdir(py_pkg_src):
+            py_pkg_dst = os.path.join(extdir, "python")
+            if os.path.isdir(py_pkg_dst):
+                shutil.rmtree(py_pkg_dst)
+            shutil.copytree(
+                py_pkg_src,
+                py_pkg_dst,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "kernels_*"),
+            )
+            _stage_python_kernel_package(py_pkg_src, py_pkg_dst, self.device)
+
+        _stage_python_v2_package(self.base_dir, extdir, self.device)
+
+        _stage_triton_npu_runtime_binaries(self.base_dir, extdir, self.device)
+
+        _stage_mooncake_runtime_binaries(cmake_dir, extdir)
+
+        _stage_mlu_triton_kernels(self.base_dir, extdir, self.device)
+
+        _stage_triton_jit_scripts(self.base_dir, extdir)
+
+        _stage_auto_tuning_config(self.base_dir, extdir)
+
+        if BUILD_EXPORT:
+            # build export module
+            build_args = base_build_args + ["--target export_module"]
+            subprocess.check_call([cmake_cmd, "--build", ".", "--verbose"] + build_args, cwd=cmake_dir)
+
+        if BUILD_TEST_FILE:
+            # build tests target
+            build_args = base_build_args + ["--target all_tests"]
+            subprocess.check_call([cmake_cmd, "--build", ".", "--verbose"] + build_args, cwd=cmake_dir)
+
+
+class ExtBuildSingleTest(ExtBuild):
+    """Inherit ExtBuild, used to build and run a single test"""
+
+    user_options = ExtBuild.user_options + [
+        ("test-name=", None, "name of the test target to build and run"),
+    ]
+
+    def initialize_options(self) -> None:
+        ExtBuild.initialize_options(self)
+        self.test_name: str | None = None
+
+    def finalize_options(self) -> None:
+        ExtBuild.finalize_options(self)
+        if not self.test_name:
+            raise ValueError("--test-name is required for ExtBuildSingleTest")
+
+    def build_cmake_targets(
+        self,
+        ext: CMakeExtension,
+        cmake_args: list[str],
+        build_args: list[str],
+        env: dict[str, str],
+        extdir: str,
+        product: str,
+    ) -> None:
+        """Override method: only build the specified test target and run"""
+        cmake_dir = get_cmake_dir()
+        subprocess.check_call(["cmake", self.base_dir] + cmake_args, cwd=cmake_dir, env=env)
+
+        base_build_args = build_args
+        # Only build the specified test target
+        build_args += ["--target", self.test_name]
+        subprocess.check_call(["cmake", "--build", ".", "--verbose"] + build_args, cwd=cmake_dir)
+
+        env = prepare_test_environment(env, cmake_dir)
+        logger.info(f"Test Torch extensions cache: {env['TORCH_EXTENSIONS_DIR']}")
+        logger.info(f"Running CTest cases for target: {self.test_name}")
+        try:
+            subprocess.check_call(
+                ["ctest", "-L", f"^target:{re.escape(self.test_name)}$", "--no-tests=error", "--verbose"],
+                cwd=cmake_dir,
+                env=env,
+            )
+            logger.info(f"✅ Test {self.test_name} passed!")
+        except subprocess.CalledProcessError as e:
+            logger.exception(f"❌ Test {self.test_name} failed with exit code {e.returncode}")
+            raise
+
+
+class BuildDistWheel(bdist_wheel):
+    user_options = bdist_wheel.user_options + [
+        ("device=", None, "target device type (npu or mlu or cuda or ilu or musa)"),
+        ("arch=", None, "target arch type (x86 or arm)"),
+        ("tilelang-jobs=", None, "maximum parallel TileLang compile workers"),
+    ]
+
+    def initialize_options(self) -> None:
+        super().initialize_options()
+        self.device: str | None = None
+        self.arch: str | None = None
+        self.tilelang_jobs: int | str | None = None
+        # Cache the original dist name early so finalize_options is idempotent
+        # and so name changes are visible to egg_info/metadata generation.
+        self._base_dist_name = self.distribution.metadata.name
+
+    def finalize_options(self) -> None:
+        # IMPORTANT: mutate distribution name BEFORE super().finalize_options().
+        # bdist_wheel finalization may finalize/cache egg_info metadata; if we
+        # change the name afterwards, the wheel filename and METADATA can diverge
+        # (pip will reject the wheel as "inconsistent name").
+        name = self._base_dist_name
+
+        # generate distribution name suffix
+        if self.device:
+            name += f"_{self.device}"
+
+        torch_version = get_torch_version(self.device)
+        if torch_version:
+            name += f"_torch{torch_version}"
+
+        self.distribution.metadata.name = name
+        # build may have already finalized or generated metadata under the base name.
+        self.reinitialize_command("egg_info")
+        super().finalize_options()
+
+    def run(self) -> None:
+        global BUILD_TEST_FILE
+
+        build_ext_cmd = self.get_finalized_command("build_ext")
+        build_ext_cmd.device = self.device
+        build_ext_cmd.arch = self.arch
+        build_ext_cmd.tilelang_jobs = self.tilelang_jobs
+
+        logger.info("🔨 build project...")
+        self.run_command("build")
+
+        if BUILD_EXPORT and "SKIP_TEST" not in os.environ:
+            subprocess.check_call(
+                [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    "-q",
+                    os.path.join(get_base_dir(), "tests", "pybind_runtime_registration_test.py"),
+                ],
+                env={
+                    **os.environ,
+                    "XLLM_EXPORT_PATH": os.path.abspath(build_ext_cmd.get_ext_fullpath("xllm.xllm_export")),
+                    "TORCH_DEVICE_BACKEND_AUTOLOAD": "0",
+                },
+            )
+
+        if "SKIP_TEST" in os.environ:
+            logger.info("⏭️ skipping UT because SKIP_TEST is set")
+        else:
+            logger.info("🧪 testing UT...")
+            self.run_command("test")
+
+        if self.arch == "arm":
+            ext_path = get_base_dir() + f"/build/lib.linux-aarch64-cpython-{get_python_version()}/"
+        else:
+            ext_path = get_base_dir() + f"/build/lib.linux-x86_64-cpython-{get_python_version()}/"
+        if len(ext_path) == 0:
+            logger.error("❌ Build wheel failed, not found path.")
+            exit(1)
+        tmp_path = os.path.join(ext_path, "xllm")
+        for root, dirs, files in os.walk(tmp_path):
+            for item in files:
+                path = os.path.join(root, item)
+                if "_test" in item and os.path.isfile(path):
+                    os.remove(path)
+        BUILD_TEST_FILE = False
+        # Strip before super().run() so the wheel and the Mooncake runtime
+        # copied from this directory ship the smaller binaries.
+        strip_release_debug_symbols(tmp_path)
+
+        self.skip_build = True
+        InstallWheel._building_wheel = True
+        try:
+            super().run()
+        finally:
+            InstallWheel._building_wheel = False
+
+        wheel_path = _locate_distribution_wheel(self.distribution, self.dist_dir)
+        if wheel_path is None:
+            raise RuntimeError(f"bdist_wheel finished without a wheel in {self.dist_dir}")
+        # install builds a wheel through this command and then pip-installs it.
+        # The release directory is a bdist_wheel artifact, not an install side effect.
+        if _release_pack_requested(self.distribution):
+            collect_xllm_release_pack(
+                get_base_dir(),
+                os.path.join(ext_path, "xllm"),
+                get_cmake_dir(),
+                self.device or "",
+                self.dist_dir,
+                wheel_path,
+            )
+        else:
+            logger.info("Skip xllm release pack. install builds the wheel only; run bdist_wheel to assemble xllm_pack.")
+
+
+def _release_pack_requested(distribution: Any) -> bool:
+    """Return whether this process was started as ``bdist_wheel``.
+
+    ``python setup.py install`` reaches this command through InstallWheel.
+    setuptools keeps only the user-facing commands on ``distribution.commands``,
+    so that nested ``bdist_wheel`` must not assemble ``xllm_pack``.
+    """
+    return "bdist_wheel" in getattr(distribution, "commands", ())
+
+
+def _locate_distribution_wheel(distribution: Any, dist_dir: str | None) -> str | None:
+    """Return the wheel bdist_wheel just recorded, falling back to dist_dir."""
+    wheels = [
+        path
+        for command, _, path in getattr(distribution, "dist_files", [])
+        if command == "bdist_wheel" and path.endswith(".whl") and os.path.isfile(path)
+    ]
+    if wheels:
+        return max(wheels, key=os.path.getmtime)
+    candidates = glob.glob(os.path.join(dist_dir or "dist", "*.whl"))
+    if candidates:
+        return max(candidates, key=os.path.getmtime)
+    return None
+
+
+class InstallWheel(install):
+    """`python setup.py install` builds the wheel, then pip-installs it.
+
+    The nested bdist_wheel does not assemble xllm_pack. Run bdist_wheel itself
+    when the release directory is needed.
+
+    bdist_wheel re-invokes the install command internally to stage files into
+    its own build directory; the _building_wheel guard makes that re-entrant
+    call fall back to the standard install behavior to avoid infinite recursion.
+    """
+
+    _building_wheel = False
+
+    def run(self) -> None:
+        if InstallWheel._building_wheel:
+            super().run()
+            return
+
+        InstallWheel._building_wheel = True
+        try:
+            logger.info("📦 building wheel before install...")
+            self.run_command("bdist_wheel")
+        finally:
+            InstallWheel._building_wheel = False
+
+        wheel_path = self._locate_built_wheel()
+        if not wheel_path:
+            logger.error("❌ Install failed: no built wheel found.")
+            exit(1)
+
+        logger.info(f"⬇️  installing wheel: {wheel_path}")
+        try:
+            subprocess.check_call(
+                [
+                    sys.executable,
+                    "-m",
+                    "pip",
+                    "install",
+                    "--force-reinstall",
+                    "--no-deps",
+                    wheel_path,
+                ]
+            )
+        except subprocess.CalledProcessError:
+            logger.exception(f"❌ Failed to install wheel: {wheel_path}")
+            exit(1)
+        logger.info(f"✅ Installed {os.path.basename(wheel_path)}")
+
+    def _locate_built_wheel(self) -> str | None:
+        # bdist_wheel records produced artifacts in distribution.dist_files.
+        bdist_wheel_cmd = self.get_finalized_command("bdist_wheel")
+        dist_dir = getattr(bdist_wheel_cmd, "dist_dir", None) or "dist"
+        return _locate_distribution_wheel(self.distribution, dist_dir)
+
+
+class TestUT(Command):
+    description = "Run all testing binary."
+    user_options = []
+
+    # Multi-device tests must not overlap other tests. Add suites or individual
+    # cases here unless CTest already isolates them with RUN_SERIAL.
+    # Use CTest names; selected suites retain per-case results in GTest XML.
+    SEQUENTIAL_TESTS = [
+        "python_executor_test",
+        "ReduceScatterMultiDeviceTest",
+        "BroadcastMultiDeviceTest",
+        "AllGatherBaseMultiDeviceTest",
+        "DeepEPMultiDeviceTest",
+        "AttentionMultiDeviceTest",
+        "PackedAttentionParallelTest",
+        "AttentionPrefillParallelTest",
+        "AttentionCpTpDcpTest",
+        "DcpChunkedParallelTest",
+        "V32AttentionParallelTest",
+        "MluMlaPrefillTpTest",
+        "Glm5AttentionDcpTest",
+        "DecoderCpParallelTest",
+        "DecoderDpParallelTest",
+        "V32DecoderParallelTest",
+        "RowParallelLinearTest",
+        "DsaDeepEpDecoderTest",
+        "Glm52MluForwardTest",
+        "Glm5NextMluPcpRegressionTest",
+        "Glm5NextStatePcpTest",
+        "DeepseekV41DpDecodeTest",
+        "VlmWorkerSamplingTest",
+        "MluDFlash2SamplingGuardTest.OtherDeviceInputsAreRejected",
+        "MLUBatchMemcpyTest.RejectsStreamFromAnotherDevice",
+        "MLUBatchMemcpyTest.DeviceStreamPoolUsesRepresentedDevice",
+        "FusedMoEAll2AllMultiDeviceTest",
+        "SparseMoECollectiveTest",
+    ]
+
+    def initialize_options(self) -> None:
+        pass
+
+    def finalize_options(self) -> None:
+        pass
+
+    def run_ctest(self, cmake_dir: str) -> int:
+        # Large build containers can report hundreds of host CPUs while the
+        # tests still share a small number of NPU devices.  Starting one test
+        # per CPU oversubscribes the device and makes resource-sensitive tests
+        # flaky or appear to hang.  Keep the default bounded while preserving
+        # an explicit override for larger test hosts.
+        default_parallel: int = min(os.cpu_count() or 1, 64)
+        test_parallel: str = os.getenv("CTEST_PARALLEL", str(default_parallel))
+        logger.info(f"Test parallelism: {test_parallel} (set CTEST_PARALLEL to override)")
+        test_environment = prepare_test_environment(dict(os.environ), cmake_dir)
+        logger.info(f"Test Torch extensions cache: {test_environment['TORCH_EXTENSIONS_DIR']}")
+
+        def run_subprocess_with_streaming(
+            cmd: list[str],
+            error_message: str,
+            warn_if_no_tests: bool = False,
+        ) -> None:
+            """Helper function to run subprocess and stream output"""
+            process = subprocess.Popen(
+                cmd,
+                cwd=cmake_dir,
+                env=test_environment,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+
+            if process.stdout is None:
+                raise RuntimeError("Failed to capture subprocess stdout for streaming.")
+
+            output_lines: list[str] = []
+            for line in iter(process.stdout.readline, ""):
+                # Stream raw subprocess output as-is to preserve ctest formatting.
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                output_lines.append(line)
+
+            return_code: int = process.wait()
+
+            # Warn if no tests were found, but don't fail (some backends may not compile certain tests)
+            if warn_if_no_tests and return_code == 0:
+                output_text: str = "".join(output_lines)
+                if "No tests were found" in output_text:
+                    logger.warning("No tests matched the pattern (this is OK for some backends).")
+                    return
+
+            if return_code != 0:
+                logger.error(error_message)
+                raise subprocess.CalledProcessError(return_code, cmd)
+
+        try:
+            # Step 1: Run all tests EXCEPT sequential ones in parallel
+            if self.SEQUENTIAL_TESTS:
+                exclude_pattern = "|".join(self.SEQUENTIAL_TESTS)
+                logger.info("=" * 80)
+                logger.info(f"Running tests in parallel (excluding: {', '.join(self.SEQUENTIAL_TESTS)})...")
+                logger.info("=" * 80)
+                run_subprocess_with_streaming(
+                    [
+                        "ctest",
+                        "--output-on-failure",
+                        "--parallel",
+                        test_parallel,
+                        "--repeat",
+                        "until-pass:5",
+                        "-E",
+                        exclude_pattern,
+                    ],
+                    "Parallel tests failed.",
+                )
+            else:
+                logger.info("=" * 80)
+                logger.info("Running all tests in parallel...")
+                logger.info("=" * 80)
+                run_subprocess_with_streaming(
+                    ["ctest", "--output-on-failure", "--parallel", test_parallel, "--repeat", "until-pass:5"],
+                    "Parallel tests failed.",
+                )
+
+            # Step 2: Run sequential tests one by one
+            serial_started = time.monotonic()
+            for idx, test_name in enumerate(self.SEQUENTIAL_TESTS, start=2):
+                logger.info("=" * 80)
+                logger.info(f"Step {idx}: Running {test_name} sequentially...")
+                logger.info("=" * 80)
+                # Use pattern matching to include all test cases under the test class
+                # e.g., ReduceScatterMultiDeviceTest matches ReduceScatterMultiDeviceTest.BasicTest, etc.
+                run_subprocess_with_streaming(
+                    ["ctest", "--output-on-failure", "--parallel", "1", "--repeat", "until-pass:5", "-R", test_name],
+                    f"Sequential test {test_name} failed.",
+                    warn_if_no_tests=True,
+                )
+
+            logger.info("Serial test groups wall time: %.2f sec", time.monotonic() - serial_started)
+
+            logger.info("=" * 80)
+            logger.info("All tests passed!")
+            logger.info("=" * 80)
+            return 0
+        except subprocess.CalledProcessError as e:
+            logger.exception(f"ctest failed: {e.stderr}")
+            exit(1)
+
+    def run(self) -> None:
+        self.run_ctest(get_cmake_dir())
+
+
+class SingleTest(Command):
+    """Command to build and run a single test"""
+
+    description = "Build and run a single test target."
+    # test_name should match a CMake/CTest target name, for example:
+    #   python setup.py test --test-name common_test
+    user_options = [
+        ("test-name=", None, "name of the test target to build and run (e.g. platform_vmm_test)"),
+        ("device=", None, "target device type (npu or mlu or cuda or ilu)"),
+        ("arch=", None, "target arch type (x86 or arm)"),
+        ("generate-so=", None, "generate so or binary"),
+        ("tilelang-jobs=", None, "maximum parallel TileLang compile workers"),
+    ]
+
+    def initialize_options(self) -> None:
+        self.test_name: str | None = None
+        self.device: str | None = None
+        self.arch: str | None = None
+        self.generate_so: bool = False
+        self.tilelang_jobs: int | str | None = None
+
+    def finalize_options(self) -> None:
+        if not self.test_name:
+            raise ValueError("--test-name is required for single_test command")
+
+    def run(self) -> None:
+        # Create ExtBuildSingleTest instance and set parameters
+        build_ext = ExtBuildSingleTest(self.distribution)
+        build_ext.initialize_options()
+        build_ext.test_name = self.test_name
+        build_ext.device = self.device
+        build_ext.arch = self.arch
+        build_ext.generate_so = self.generate_so
+        build_ext.tilelang_jobs = self.tilelang_jobs
+        build_ext.finalize_options()
+
+        # Ensure extension modules are set
+        if not hasattr(build_ext, "extensions") or not build_ext.extensions:
+            build_ext.extensions = self.distribution.ext_modules
+
+        # Run build
+        build_ext.run()
+
+
+def parse_arguments() -> dict[str, Any]:
+    parser = argparse.ArgumentParser(
+        description="Setup helper for building xllm",
+        epilog="Example: python setup.py build",
+        usage="%(prog)s [COMMAND] [OPTIONS]",
+    )
+
+    parser.add_argument(
+        "setup_args", nargs="*", metavar="argparse.REMAINDER", help="setup command (build, test, bdist_wheel, etc.)"
+    )
+
+    parser.add_argument(
+        "--device",
+        type=str.lower,
+        choices=["auto", "npu", "mlu", "cuda", "ilu", "musa", "dcu", "maca"],
+        default="auto",
+        help="Device type: npu, mlu, ilu, cuda or musa or maca (case-insensitive)",
+    )
+    parser.add_argument(
+        "--generate-so",
+        type=str.lower,
+        choices=["true", "false", "1", "0", "yes", "no", "y", "n", "on", "off"],
+        default="false",
+        help="Whether to generate so or binary",
+    )
+    parser.add_argument(
+        "--deps",
+        action="store_true",
+        help="Force installation of Mooncake build dependencies",
+    )
+    parser.add_argument(
+        "--test-name",
+        type=str,
+        default=None,
+        help="Name of the test target to build and run; when omitted, all tests run",
+    )
+    parser.add_argument(
+        "--tilelang-jobs",
+        type=int,
+        default=None,
+        help="Maximum parallel TileLang compile workers, e.g. --tilelang-jobs 16; auto-selects a safe default when omitted",
+    )
+
+    args = parser.parse_args()
+
+    sys.argv = [sys.argv[0]] + args.setup_args
+
+    generate_so = args.generate_so.lower() in ("true", "1", "yes", "y", "on")
+    return {
+        "device": args.device,
+        "force_dependencies": args.deps,
+        "generate_so": generate_so,
+        "test_name": args.test_name,
+        "tilelang_jobs": args.tilelang_jobs,
+    }
+
+
+if __name__ == "__main__":
+    config = parse_arguments()
+
+    arch = get_cpu_arch()
+    device = config["device"]
+    if device == "auto":
+        device = get_device_type()
+    logger.info(f"🚀 Build xllm with CPU arch: {arch}, target device: {device}")
+    pre_build(device, force_dependencies=config["force_dependencies"])
+
+    generate_so = config["generate_so"]
+    test_name = config.get("test_name")
+    tilelang_jobs = config.get("tilelang_jobs")
+
+    if "SKIP_TEST" in os.environ:
+        BUILD_TEST_FILE = False
+    if "SKIP_EXPORT" in os.environ:
+        BUILD_EXPORT = False
+
+    version = get_version()
+
+    # check and install git pre-commit
+    check_and_install_pre_commit()
+
+    test_cmd = SingleTest if test_name else TestUT
+    options = {
+        "build_ext": {
+            "device": device,
+            "arch": arch,
+            "generate_so": generate_so,
+            "tilelang_jobs": tilelang_jobs,
+        },
+        "bdist_wheel": {
+            "device": device,
+            "arch": arch,
+            "tilelang_jobs": tilelang_jobs,
+        },
+    }
+    if test_name:
+        options["test"] = {
+            "device": device,
+            "arch": arch,
+            "generate_so": generate_so,
+            "test_name": test_name,
+            "tilelang_jobs": tilelang_jobs,
+        }
+
+    setup(
+        name="xllm",
+        version=version,
+        license="Apache 2.0",
+        author="xLLM Team",
+        author_email="infer@xllm.ai",
+        description="A high-performance inference system for large language models.",
+        long_description=read_readme(),
+        long_description_content_type="text/markdown",
+        url="https://github.com/xLLM-AI/xllm",
+        project_urls={
+            "Homepage": "https://xllm-ai.com/",
+            "Documentation": "https://docs.xllm-ai.com/",
+        },
+        classifiers=[
+            "Intended Audience :: Developers",
+            "Intended Audience :: Education",
+            "Programming Language :: C++",
+            "Programming Language :: Python :: 3 :: Only",
+            "Programming Language :: Python :: 3.10",
+            "Programming Language :: Python :: 3.11",
+            "Programming Language :: Python :: 3.12",
+            "Operating System :: POSIX",
+            "License :: OSI Approved :: Apache Software License",
+            "Topic :: Scientific/Engineering",
+            "Topic :: Scientific/Engineering :: Artificial Intelligence",
+        ],
+        ext_modules=[CMakeExtension("xllm", "xllm/")],
+        cmdclass={"build_ext": ExtBuild, "test": test_cmd, "install": InstallWheel, "bdist_wheel": BuildDistWheel},
+        options=options,
+        packages=find_namespace_packages(include=["scripts", "scripts.*"]),
+        zip_safe=False,
+        py_modules=[
+            "xllm/launch_server",
+            "xllm/__init__",
+            "xllm/pybind/llm",
+            "xllm/pybind/vlm",
+            "xllm/pybind/dit",
+            "xllm/pybind/embedding",
+            "xllm/pybind/utils",
+            "xllm/pybind/args",
+            "xllm/pybind/params",
+            "xllm/pybind/errors",
+            "xllm/pybind/mm_utils",
+        ],
+        python_requires=">=3.10",
+    )

@@ -1,0 +1,317 @@
+/* Copyright 2025-2026 The xLLM Authors.
+Copyright 2024 The ScaleLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include "worker.h"
+
+#include <folly/Unit.h>
+#include <folly/futures/Future.h>
+#include <glog/logging.h>
+#include <torch/torch.h>
+
+#include <memory>
+#include <optional>
+#include <utility>
+#include <vector>
+
+#include "common/metrics.h"
+#include "core/framework/config/speculative_config.h"
+#include "core/runtime/dflash2_worker_impl.h"
+#include "core/runtime/dflash_worker_impl.h"
+#include "core/runtime/embedding_delivery_manager.h"
+#include "core/runtime/encoder_worker_impl.h"
+#include "framework/kv_cache/kv_cache.h"
+#include "framework/model/model_input_params.h"
+#include "framework/state_dict/state_dict.h"
+#include "runtime/dit_worker_impl.h"
+#include "runtime/dspark_worker_impl.h"
+#include "runtime/eagle3_worker_impl.h"
+#include "runtime/embed_vlm_worker_impl.h"
+#include "runtime/embed_worker_impl.h"
+#include "runtime/llm_worker_impl.h"
+#include "runtime/mm_embed_vlm_worker_impl.h"
+#include "runtime/mtp_worker_impl.h"
+#include "runtime/suffix_worker_impl.h"
+#include "runtime/vlm_worker_impl.h"
+#include "util/timer.h"
+
+namespace xllm {
+Worker::Worker(const ParallelArgs& parallel_args,
+               const torch::Device& device,
+               const runtime::Options& options,
+               WorkerType worker_type) {
+  if (options.enable_speculative_decode()) {
+    const std::string& algorithm = options.speculative_algorithm();
+    LOG(INFO) << "Speculative decode is enabled, algorithm: " << algorithm;
+    if (SpeculativeConfig::is_eagle3_algorithm(algorithm)) {
+      impl_ = new Eagle3WorkerImpl(parallel_args, device, options, worker_type);
+    } else if (SpeculativeConfig::is_dflash_algorithm(algorithm)) {
+      impl_ = new DFlashWorkerImpl(parallel_args, device, options, worker_type);
+    } else if (SpeculativeConfig::is_dflash2_algorithm(algorithm)) {
+#if defined(USE_MUSA)
+      CHECK(ModelConfig::is_python_v2_model_impl(
+          ModelConfig::get_instance().model_impl()))
+          << "MUSA DFlash2 requires --model_impl=python_v2.";
+#elif !defined(USE_NPU) && !defined(USE_MLU)
+      LOG(FATAL)
+          << "DFlash2 speculative decoding is only supported on NPU, MLU and "
+             "MUSA.";
+#endif
+      impl_ =
+          new DFlash2WorkerImpl(parallel_args, device, options, worker_type);
+    } else if (SpeculativeConfig::is_dspark_algorithm(algorithm)) {
+      impl_ = new DSparkWorkerImpl(parallel_args, device, options, worker_type);
+    } else if (SpeculativeConfig::is_suffix_algorithm(algorithm)) {
+      impl_ = new SuffixWorkerImpl(parallel_args, device, options, worker_type);
+    } else if (SpeculativeConfig::is_mtp_algorithm(algorithm)) {
+      impl_ = new MTPWorkerImpl(parallel_args, device, options, worker_type);
+    } else {
+      LOG(FATAL) << "Unsupported speculative decoding algorithm: " << algorithm;
+    }
+  } else if (worker_type == WorkerType::LLM) {
+    impl_ = new LLMWorkerImpl(parallel_args, device, options);
+  } else if (worker_type == WorkerType::VLM) {
+    impl_ = new VLMWorkerImpl(parallel_args, device, options);
+  } else if (worker_type == WorkerType::ELM) {
+    impl_ = new EmbedWorkerImpl(parallel_args, device, options);
+  } else if (worker_type == WorkerType::EVLM) {
+    impl_ = new EmbedVLMWorkerImpl(parallel_args, device, options);
+  } else if (worker_type == WorkerType::MMEVLM) {
+    impl_ = new MMEmbedVLMWorkerImpl(parallel_args, device, options);
+  } else if (worker_type == WorkerType::ENCODER) {
+    impl_ = new EncoderWorkerImpl(parallel_args, device, options);
+  } else if (worker_type == WorkerType::DIT) {
+    impl_ = new DiTWorkerImpl(parallel_args, device, options);
+  } else {
+    LOG(ERROR) << "Unknown worker type, please check logic";
+  }
+}
+
+Worker::~Worker() { delete impl_; }
+
+bool Worker::init_model(const std::string& model_weights_path,
+                        int32_t random_seed,
+                        MasterStatus master_status) {
+  return impl_->init_model(model_weights_path, random_seed, master_status);
+}
+
+bool Worker::allocate_kv_cache(const KVCacheShape& kv_cache_shape) {
+  return impl_->allocate_kv_cache(kv_cache_shape);
+}
+
+void Worker::get_cache_info(uint64_t& cluster_id,
+                            std::string& addr,
+                            uint16_t& port) {
+  impl_->get_cache_info(cluster_id, addr, port);
+}
+
+bool Worker::link_cluster(const std::vector<uint64_t>& cluster_ids,
+                          const std::vector<std::string>& addrs,
+                          const std::vector<uint16_t>& ports) {
+  return impl_->link_cluster(cluster_ids, addrs, ports);
+}
+
+bool Worker::unlink_cluster(const std::vector<uint64_t>& cluster_ids,
+                            const std::vector<std::string>& addrs,
+                            const std::vector<uint16_t>& ports) {
+  return impl_->unlink_cluster(cluster_ids, addrs, ports);
+}
+
+std::tuple<int64_t, int64_t> Worker::estimate_kv_cache_capacity() {
+  return impl_->estimate_kv_cache_capacity();
+}
+
+ForwardInput Worker::prepare_inputs(Batch& batch) {
+  return impl_->prepare_inputs(batch);
+}
+
+std::optional<ForwardOutput> Worker::step(const ForwardInput& inputs) {
+  return impl_->step(inputs);
+}
+
+const bool Worker::is_driver() { return impl_->is_driver(); }
+
+folly::SemiFuture<std::tuple<int64_t, int64_t>>
+Worker::estimate_kv_cache_capacity_async() {
+  return impl_->estimate_kv_cache_capacity_async();
+}
+
+folly::SemiFuture<std::optional<ForwardOutput>> Worker::step_async(
+    const ForwardInput& inputs) {
+  return impl_->step_async(inputs);
+}
+
+folly::SemiFuture<folly::Unit> Worker::process_group_test_async() {
+  return impl_->process_group_test_async();
+}
+
+// initialize model, cache manager. async call
+folly::SemiFuture<bool> Worker::init_model_async(
+    const std::string& model_weights_path,
+    int32_t random_seed,
+    MasterStatus master_status) {
+  return impl_->init_model_async(
+      model_weights_path, random_seed, master_status);
+}
+
+CacheBlockCounts Worker::probe_cache_capacity() {
+  return impl_->probe_cache_capacity();
+}
+
+CacheAllocation Worker::allocate_kv_cache(const CacheBlockCounts& hbm) {
+  return impl_->allocate_kv_cache(hbm);
+}
+
+folly::SemiFuture<bool> Worker::pull_kv_blocks_async(
+    const uint64_t src_cluster_id,
+    const std::string& src_addr,
+    const std::vector<KVTransferMapping>& mappings,
+    const std::string& rpc_attempt_id) {
+  return impl_->pull_kv_blocks_async(
+      src_cluster_id, src_addr, mappings, rpc_attempt_id);
+}
+
+uint32_t Worker::transfer_kv_blocks(
+    const uint64_t batch_id,
+    const std::vector<BlockTransferInfo>& block_transfer_info) {
+  return impl_->transfer_kv_blocks(batch_id, std::move(block_transfer_info));
+}
+
+std::vector<uint8_t> Worker::prefetch_kv_blocks(
+    Slice<BlockTransferInfo>& block_transfer_info,
+    StoreGetStats* stats) {
+  return impl_->prefetch_kv_blocks(block_transfer_info, stats);
+}
+
+std::vector<uint8_t> Worker::probe_kv_blocks(
+    Slice<BlockTransferInfo>& block_transfer_info) {
+  return impl_->probe_kv_blocks(block_transfer_info);
+}
+
+const torch::Device& Worker::device() const { return impl_->device(); }
+
+folly::SemiFuture<std::optional<ForwardOutput>>
+Worker::get_last_step_result_async() {
+  folly::Promise<std::optional<ForwardOutput>> promise;
+  auto future = promise.getSemiFuture();
+  threadpool_.schedule([this, promise = std::move(promise)]() mutable {
+    promise.setValue(impl_->get_last_step_result());
+  });
+  return future;
+}
+
+int64_t Worker::get_active_activation_memory() {
+  return impl_->get_active_activation_memory();
+}
+
+folly::SemiFuture<int64_t> Worker::get_active_activation_memory_async() {
+  folly::Promise<int64_t> promise;
+  auto future = promise.getSemiFuture();
+  threadpool_.schedule([this, promise = std::move(promise)]() mutable {
+    promise.setValue(impl_->get_active_activation_memory());
+  });
+  return future;
+}
+
+bool Worker::sleep(MasterStatus master_status) {
+  return impl_->sleep(master_status);
+}
+
+bool Worker::wakeup(const WakeupOptions& options) {
+  return impl_->wakeup(options);
+}
+
+bool Worker::update_weights(const std::string& weights_path) {
+  return impl_->update_weights(weights_path);
+}
+
+bool Worker::load_lora_adapter(const std::string& lora_name,
+                               const std::string& lora_path,
+                               const std::string& base_model_name,
+                               uint64_t lora_int_id) {
+  return impl_->load_lora_adapter(
+      lora_name, lora_path, base_model_name, lora_int_id);
+}
+
+bool Worker::unload_lora_adapter(const std::string& lora_name) {
+  return impl_->unload_lora_adapter(lora_name);
+}
+
+folly::SemiFuture<bool> Worker::wakeup_async(const WakeupOptions& options) {
+  folly::Promise<bool> promise;
+  auto future = promise.getSemiFuture();
+  threadpool_.schedule([this, options, promise = std::move(promise)]() mutable {
+    promise.setValue(this->wakeup(options));
+  });
+  return future;
+}
+
+bool Worker::start_profile() { return impl_->start_profile(); }
+
+bool Worker::stop_profile() { return impl_->stop_profile(); }
+
+folly::SemiFuture<bool> Worker::start_profile_async() {
+  folly::Promise<bool> promise;
+  auto future = promise.getSemiFuture();
+  threadpool_.schedule([this, promise = std::move(promise)]() mutable {
+    promise.setValue(this->start_profile());
+  });
+  return future;
+}
+
+folly::SemiFuture<bool> Worker::stop_profile_async() {
+  folly::Promise<bool> promise;
+  auto future = promise.getSemiFuture();
+  threadpool_.schedule([this, promise = std::move(promise)]() mutable {
+    promise.setValue(this->stop_profile());
+  });
+  return future;
+}
+EmbeddingReceivePreparation Worker::prepare_embedding_receive(
+    const std::string& attach_id,
+    uint32_t quarantine_ttl_ms,
+    std::vector<EmbeddingReceiveItem> items) {
+  return impl_->prepare_embedding_receive(
+      attach_id, quarantine_ttl_ms, std::move(items));
+}
+
+void Worker::free_embedding_receive(const std::string& attach_id,
+                                    bool immediate) {
+  impl_->free_embedding_receive(attach_id, immediate);
+}
+
+folly::SemiFuture<EmbeddingDeliveryAcceptance>
+Worker::accept_embedding_delivery_async(EmbeddingDeliveryPlan plan) {
+  return impl_->accept_embedding_delivery_async(std::move(plan));
+}
+
+folly::SemiFuture<std::vector<EmbeddingDeliveryAcceptance>>
+Worker::accept_embedding_deliveries_async(
+    std::vector<EmbeddingDeliveryPlan> plans) {
+  return impl_->accept_embedding_deliveries_async(std::move(plans));
+}
+
+bool Worker::shutdown_embedding_resources() {
+  return impl_->shutdown_embedding_resources();
+}
+
+bool Worker::cancel_embedding_request(const std::string& uid) {
+  return impl_->cancel_embedding_request(uid);
+}
+bool Worker::init_embedding_resources() {
+  return impl_->init_embedding_resources();
+}
+
+}  // namespace xllm

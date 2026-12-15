@@ -1,0 +1,25 @@
+include(cc_library)
+
+cc_library(
+  NAME
+    platform_npu
+  HDRS
+    npu_layer_synchronizer.h
+    npu_batch_memcpy.h
+    npu_host_registration.h
+    device_capture_lock.h
+    acl_graph_task_update_context.h
+    npu_profiler.h
+    npu_python_runtime.h
+  SRCS
+    npu_layer_synchronizer.cpp
+    npu_batch_memcpy.cpp
+    npu_profiler.cpp
+    npu_python_runtime.cpp
+  DEPS
+    torch_npu
+    glog::glog
+    torch
+    ascendcl
+    pybind11::embed
+)

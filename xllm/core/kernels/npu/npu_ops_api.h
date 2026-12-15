@@ -1,0 +1,555 @@
+/* Copyright 2025-2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#pragma once
+#include <torch/torch.h>
+
+#include <optional>
+#include <string>
+#include <tuple>
+#include <vector>
+
+#include "custom_functions_npu/atb_common.h"
+
+namespace c10d {
+class Work;
+}  // namespace c10d
+
+namespace xllm {
+class ProcessGroup;
+}  // namespace xllm
+
+namespace xllm::kernel::npu {
+
+void reshape_paged_cache(torch::Tensor& key,
+                         std::optional<torch::Tensor>& value,
+                         torch::Tensor& k_cache,
+                         std::optional<torch::Tensor>& v_cache,
+                         const torch::Tensor& slot_mapping);
+
+void batch_prefill(const torch::Tensor& query,
+                   const torch::Tensor& key,
+                   const torch::Tensor& value,
+                   const torch::Tensor& mask,
+                   const torch::Tensor& seq_len,
+                   float scale,
+                   torch::Tensor& output);
+
+void batch_decode(const torch::Tensor& query,
+                  const torch::Tensor& k_cache,
+                  const torch::Tensor& v_cache,
+                  float scale,
+                  const torch::Tensor& block_table,
+                  const torch::Tensor& seq_lens,
+                  torch::Tensor& output);
+
+void apply_rotary(torch::Tensor& query,
+                  torch::Tensor& key,
+                  const torch::Tensor& cos,
+                  const torch::Tensor& sin,
+                  const std::string& input_layout);
+
+std::tuple<torch::Tensor, torch::Tensor> npu_fused_infer_attention(
+    const torch::Tensor& query,
+    const torch::Tensor& key,
+    const torch::Tensor& value,
+    const std::optional<torch::Tensor>& atten_mask,
+    const std::optional<torch::Tensor>& block_table,
+    const std::vector<int64_t>& actual_seq_lengths,
+    const std::vector<int64_t>& actual_seq_lengths_kv,
+    int64_t num_heads,
+    int64_t num_key_value_heads,
+    double scale,
+    int64_t block_size,
+    int64_t sparse_mode,
+    const std::string& input_layout,
+    bool softmax_lse_flag = false,
+    bool is_causal = true,
+    int64_t pre_tokens = -1,
+    int64_t next_tokens = -1);
+
+torch::Tensor npu_fused_infer_attention_decode_get_max_workspace(
+    const torch::Tensor& query,
+    const torch::Tensor& key,
+    const torch::Tensor& value,
+    const torch::Tensor& block_table,
+    const std::vector<int64_t>& actual_seq_lengths,
+    const std::vector<int64_t>& actual_seq_lengths_kv,
+    int64_t num_heads,
+    int64_t num_key_value_heads,
+    double scale,
+    int64_t block_size,
+    bool softmax_lse_flag = false);
+
+void npu_fused_infer_attention_decode_out(
+    const torch::Tensor& query,
+    const torch::Tensor& key,
+    const torch::Tensor& value,
+    const torch::Tensor& block_table,
+    const std::vector<int64_t>& actual_seq_lengths,
+    const std::vector<int64_t>& actual_seq_lengths_kv,
+    int64_t num_heads,
+    int64_t num_key_value_heads,
+    double scale,
+    int64_t block_size,
+    const torch::Tensor& workspace,
+    torch::Tensor& output,
+    torch::Tensor& softmax_lse,
+    bool softmax_lse_flag = false);
+
+void npu_fused_infer_attention_decode_out_cached(
+    const torch::Tensor& query,
+    const torch::Tensor& key,
+    const torch::Tensor& value,
+    const torch::Tensor& block_table,
+    const std::vector<int64_t>& actual_seq_lengths,
+    const std::vector<int64_t>& actual_seq_lengths_kv,
+    int64_t num_heads,
+    int64_t num_key_value_heads,
+    double scale,
+    int64_t block_size,
+    torch::Tensor& output);
+
+torch::Tensor matmul(const torch::Tensor& a,
+                     const torch::Tensor& b,
+                     const std::optional<torch::Tensor>& bias);
+
+void quantized_all_reduce(torch::Tensor& input,
+                          ProcessGroup& process_group,
+                          int64_t min_numel,
+                          c10::intrusive_ptr<c10d::Work>* work = nullptr);
+
+// Attempts the int8 quantized all-reduce for large bf16 TP collectives on
+// the native (C++ layers) path: it cuts the collective payload to one byte
+// per element plus a per-tensor scale, trading one amax reduce and a
+// quantize/dequantize pair for cheaper communication on bandwidth-bound
+// prefill all-reduces. Returns true when the quantized path handled
+// the reduction (in place); false means the caller must fall back to a plain
+// bf16 all-reduce. When `work` is not null it receives a waitable handle for
+// the whole quantize-reduce-dequantize chain (null on fallback).
+bool try_quantized_all_reduce(torch::Tensor& input,
+                              ProcessGroup& process_group,
+                              c10::intrusive_ptr<c10d::Work>* work = nullptr);
+
+// Per-tensor symmetric quantize (defined in xllm_ops/quantize.cpp); declared
+// here so the quantized all-reduce kernel has a single entry header for its
+// xllm_ops dependencies.
+at::Tensor quantize_per_tensor(const at::Tensor& self,
+                               const at::Tensor& scales,
+                               const at::Tensor& zero_points,
+                               at::ScalarType dtype,
+                               int64_t axis);
+
+torch::Tensor matmul_reduce_scatter(
+    const torch::Tensor& a,
+    const torch::Tensor& b,
+    const std::optional<torch::Tensor>& bias,
+    ProcessGroup* process_group,
+    const std::string& reduce_op,
+    int64_t comm_turn,
+    const std::string& comm_mode,
+    const std::optional<torch::Tensor>& x1_scale = std::nullopt,
+    const std::optional<torch::Tensor>& x2_scale = std::nullopt,
+    const std::optional<at::ScalarType>& output_dtype = std::nullopt);
+
+torch::Tensor active(const torch::Tensor& input, const std::string& act_mode);
+
+torch::Tensor rms_norm(const torch::Tensor& input,
+                       const torch::Tensor& weight,
+                       double eps,
+                       const std::string& mode);
+
+std::tuple<torch::Tensor, torch::Tensor> rms_norm_dynamic_quant(
+    const torch::Tensor& input,
+    const torch::Tensor& weight,
+    double eps);
+
+void npu_gemma_rms_norm(const torch::Tensor& x,
+                        const torch::Tensor& gamma,
+                        double epsilon,
+                        torch::Tensor& rstd_out,
+                        torch::Tensor& y_out);
+
+std::tuple<torch::Tensor, torch::Tensor> npu_block_sparse_attention(
+    const torch::Tensor& query,
+    const torch::Tensor& key,
+    const torch::Tensor& value,
+    const torch::Tensor& block_sparse_mask,
+    torch::IntArrayRef block_shape,
+    const std::string& q_input_layout,
+    const std::string& kv_input_layout,
+    int64_t num_key_value_heads,
+    double scale_value,
+    int64_t inner_precise,
+    int64_t softmax_lse_flag = 0,
+    std::optional<torch::IntArrayRef> actual_seq_lengths = std::nullopt,
+    std::optional<torch::IntArrayRef> actual_seq_lengths_kv = std::nullopt);
+
+std::tuple<torch::Tensor, torch::Tensor> npu_rain_fusion_attention(
+    const torch::Tensor& query,
+    const torch::Tensor& key,
+    const torch::Tensor& value,
+    const torch::Tensor& select_idx,
+    const torch::Tensor& select_num_idx,
+    torch::IntArrayRef blockshape,
+    const std::string& q_input_layout,
+    const std::string& kv_input_layout,
+    int64_t head_num,
+    double scale,
+    int64_t inner_precise,
+    std::optional<torch::IntArrayRef> actual_seq_lengths = std::nullopt,
+    std::optional<torch::IntArrayRef> actual_seq_lengths_kv = std::nullopt);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> add_rms_norm(
+    const torch::Tensor& x1,
+    const torch::Tensor& x2,
+    const torch::Tensor& gamma,
+    double epsilon);
+
+/// @brief Fused adaptive LayerNorm: LayerNorm(x, weight, bias) * (1 + scale) +
+///        shift. Calls aclnnAdaLayerNorm under the hood.
+///        The (1 + scale) is applied inside the kernel, so pass the raw scale.
+/// @param input  Input tensor [B, L, C]
+/// @param scale  Raw scale modulation factor [B, C] (kernel applies +1)
+/// @param shift  Shift modulation factor [B, C]
+/// @param weight Optional affine weight [C]
+/// @param bias   Optional affine bias [C]
+/// @param eps    Epsilon for numerical stability
+/// @return Normalized and modulated output [B, L, C]
+torch::Tensor fused_adalayer_norm(const torch::Tensor& input,
+                                  const torch::Tensor& scale,
+                                  const torch::Tensor& shift,
+                                  std::optional<torch::Tensor> weight,
+                                  std::optional<torch::Tensor> bias,
+                                  double eps);
+
+/// @brief Fused adaptive RMSNorm:
+///        RMSNorm(x, weight, eps) * (1 + scale) + shift.
+///        Calls aclnnAdaRmsNorm under the hood. The (1 + scale) is applied
+///        inside the kernel, so pass the raw scale.
+/// @param input  Input tensor [B, L, C] or [N, C]
+/// @param scale  Raw scale modulation factor (kernel applies +1)
+/// @param shift  Shift modulation factor
+/// @param weight Optional RMSNorm affine weight [C]
+/// @param eps    Epsilon for numerical stability
+/// @return Normalized and modulated output with the shape of input
+torch::Tensor fused_adarmsnorm(const torch::Tensor& input,
+                               const torch::Tensor& scale,
+                               const torch::Tensor& shift,
+                               std::optional<torch::Tensor> weight,
+                               double eps);
+
+/// @brief Channel-axis RMSNorm on a contiguous rank-5 [B, C, T, H, W] tensor
+///        (Ascend 950 / arch35 only). Calls aclnnRmsNormChannels, which reduces
+///        over dim 1 without transposing the layout.
+/// @param value [B, C, T, H, W] contiguous input
+/// @param gamma [C] channel RMSNorm weight with the dtype of value
+/// @param eps   Epsilon for numerical stability
+/// @return Channel-normalized tensor with the shape of value
+torch::Tensor rms_norm_channels(const torch::Tensor& value,
+                                const torch::Tensor& gamma,
+                                double eps);
+
+/// @brief Fused SplitQKV + Q/K RMSNorm + NeoX RoPE (Ascend 950 / arch35 only).
+///        qkv rows are [Q heads | K|V | tail]; by default K/V are two
+///        contiguous blocks, and kv_interleaved selects per-head
+///        [K0 V0 K1 V1 ...] packing. The tail columns (e.g. the per-head
+///        gate) are ignored.
+/// @param qkv     [B, S, stride] packed Q/K/V projection output
+/// @param q_gamma [head_dim] RMSNorm gamma for Q
+/// @param k_gamma [head_dim] RMSNorm gamma for K
+/// @param cos     [B, S, rope_stride] cosine table (first head_dim/2 used)
+/// @param sin     [B, S, rope_stride] sine table (first head_dim/2 used)
+/// @param num_q_heads  Number of Q heads in qkv
+/// @param num_kv_heads Number of K (and V) heads in qkv
+/// @param eps     RMSNorm epsilon
+/// @param gqa_expand Expand K/V to num_q_heads heads on output
+/// @param layout_bnsd Output [B, H, S, D] instead of [B, S, H*D]
+/// @param kv_interleaved Input KV is packed per head as [K_i, V_i]
+/// @return (q, k, v) fused outputs
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> split_qkv_norm_rope(
+    const torch::Tensor& qkv,
+    const torch::Tensor& q_gamma,
+    const torch::Tensor& k_gamma,
+    const torch::Tensor& cos,
+    const torch::Tensor& sin,
+    int64_t num_q_heads,
+    int64_t num_kv_heads,
+    double eps,
+    bool gqa_expand,
+    bool layout_bnsd,
+    bool kv_interleaved);
+
+void apply_rotary(torch::Tensor& q,
+                  torch::Tensor& k,
+                  const torch::Tensor& cos_sin_cache,
+                  const torch::Tensor& positions);
+
+torch::Tensor apply_npu_moe_token_unpermute(
+    const torch::Tensor& permuted_tokens,
+    const torch::Tensor& sorted_indices,
+    const std::optional<torch::Tensor>& probes,
+    bool padded_mode,
+    c10::OptionalIntArrayRef restore_shape);
+
+std::tuple<torch::Tensor, torch::Tensor> apply_moe_gating_topk_softmax(
+    const torch::Tensor& x,
+    const std::optional<torch::Tensor>& finished,
+    int k,
+    bool normalize);
+
+std::vector<torch::Tensor> apply_npu_grouped_matmul(
+    const torch::TensorList x,
+    const torch::TensorList weight,
+    const std::optional<torch::TensorList> bias,
+    const std::optional<torch::TensorList> scale,
+    const std::optional<torch::TensorList> offset,
+    const std::optional<torch::TensorList> antiquant_scale,
+    const std::optional<torch::TensorList> antiquant_offset,
+    const std::optional<torch::TensorList> per_token_scale,
+    const std::optional<torch::Tensor>& group_list,
+    const std::optional<torch::TensorList> activation_input,
+    const std::optional<torch::TensorList> activation_quant_scale,
+    const std::optional<torch::TensorList> activation_quant_offset,
+    std::optional<int64_t> split_item,
+    std::optional<int64_t> group_type,
+    std::optional<int64_t> group_list_type,
+    std::optional<int64_t> act_type,
+    const c10::OptionalIntArrayRef tuning_config,
+    std::optional<torch::ScalarType> output_dtype);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+apply_npu_moe_init_routing_v2(const torch::Tensor& x,
+                              const torch::Tensor& expert_idx,
+                              const std::optional<torch::Tensor>& scale,
+                              const std::optional<torch::Tensor>& offset,
+                              int active_num,
+                              int expert_capacity,
+                              int expert_num,
+                              int drop_pad_mode,
+                              int expert_tokens_num_type,
+                              bool expert_tokens_num_flag,
+                              int quant_mode,
+                              torch::IntArrayRef active_expert_range,
+                              int row_idx_type);
+
+std::tuple<torch::Tensor,
+           torch::Tensor,
+           torch::Tensor,
+           torch::Tensor,
+           torch::Tensor,
+           torch::Tensor,
+           torch::Tensor>
+apply_npu_moe_distribute_dispatch_v2(
+    const torch::Tensor& x,
+    const torch::Tensor& expert_ids,
+    const std::optional<torch::Tensor>& expert_scales,
+    const std::optional<torch::Tensor>& x_active_mask,
+    const std::optional<torch::Tensor>& scales,
+    const std::string& group_ep,
+    int64_t ep_world_size,
+    int64_t ep_rank_id,
+    int64_t moe_expert_num,
+    const std::string& group_tp,
+    int64_t tp_world_size,
+    int64_t tp_rank_id,
+    int64_t expert_shard_type,
+    int64_t shared_expert_num,
+    int64_t shared_expert_rank_num,
+    int64_t quant_mode,
+    int64_t global_bs,
+    int64_t expert_token_nums_type,
+    const std::string& comm_alg);
+
+torch::Tensor apply_npu_moe_distribute_combine_v2(
+    const torch::Tensor& expand_x,
+    const torch::Tensor& expert_ids,
+    const torch::Tensor& assist_info_for_combine,
+    const torch::Tensor& ep_send_counts,
+    const torch::Tensor& expert_scales,
+    const std::optional<torch::Tensor>& tp_send_counts,
+    const std::optional<torch::Tensor>& x_active_mask,
+    const std::optional<torch::Tensor>& expand_scales,
+    const std::optional<torch::Tensor>& shared_expert_x,
+    const std::string& group_ep,
+    int64_t ep_world_size,
+    int64_t ep_rank_id,
+    int64_t moe_expert_num,
+    const std::string& group_tp,
+    int64_t tp_world_size,
+    int64_t tp_rank_id,
+    int64_t expert_shard_type,
+    int64_t shared_expert_num,
+    int64_t shared_expert_rank_num,
+    int64_t global_bs,
+    int64_t comm_quant_mode,
+    const std::string& comm_alg);
+
+bool has_moe_distribute_dispatch_combine_v2();
+
+std::tuple<torch::Tensor, torch::Tensor> apply_npu_dispatch_ffn_combine(
+    const torch::Tensor& x,
+    const torch::TensorList weight1,
+    const torch::TensorList weight2,
+    const torch::Tensor& expert_ids,
+    const torch::TensorList scale1,
+    const torch::TensorList scale2,
+    const torch::Tensor& probs,
+    const std::optional<torch::Tensor>& x_active_mask,
+    const std::string& group,
+    int64_t max_output_size,
+    double swiglu_limit,
+    const std::optional<torch::Tensor>& output,
+    const std::optional<torch::Tensor>& expert_token_nums);
+
+bool has_dispatch_ffn_combine();
+
+std::tuple<torch::Tensor, torch::Tensor> apply_npu_dispatch_gmm_combine_decode(
+    const torch::Tensor& x,
+    const torch::Tensor& expert_ids,
+    const torch::TensorList gmm1_permuted_weight,
+    const torch::TensorList gmm1_permuted_weight_scale,
+    const torch::TensorList gmm2_weight,
+    const torch::TensorList gmm2_weight_scale,
+    const torch::Tensor& expert_scales,
+    const std::optional<torch::Tensor>& expert_smooth_scales,
+    const std::optional<torch::Tensor>& x_active_mask,
+    const std::string& group_ep,
+    int64_t ep_rank_size,
+    int64_t ep_rank_id,
+    int64_t moe_expert_num,
+    int64_t shared_expert_num,
+    int64_t shared_expert_rank_num,
+    int64_t quant_mode,
+    int64_t global_bs);
+
+bool has_dispatch_gmm_combine_decode();
+
+std::pair<torch::Tensor, torch::Tensor> apply_npu_partial_rotary_embedding(
+    const torch::Tensor& positions,
+    torch::Tensor& query,
+    torch::Tensor& key,
+    int64_t head_size,
+    int64_t rotary_dim,
+    const torch::Tensor& cos_sin_cache,
+    bool is_neox_style);
+
+torch::Tensor npu_recurrent_gated_delta_rule(
+    const torch::Tensor& query,
+    const torch::Tensor& key,
+    const torch::Tensor& value,
+    torch::Tensor& state,
+    const std::optional<torch::Tensor>& beta,
+    const std::optional<double> scale,
+    const std::optional<torch::Tensor>& actual_seq_lengths,
+    const std::optional<torch::Tensor>& ssm_state_indices,
+    const std::optional<torch::Tensor>& num_accepted_tokens,
+    const std::optional<torch::Tensor>& g,
+    const std::optional<torch::Tensor>& gk);
+
+std::tuple<torch::Tensor,
+           torch::Tensor,
+           torch::Tensor,
+           torch::Tensor,
+           std::optional<torch::Tensor>,
+           std::optional<torch::Tensor>>
+w4a8_dynamic_moe_preprocess(
+    const torch::Tensor& w13_weight,
+    const torch::Tensor& w2_weight,
+    const torch::Tensor& w13_weight_scale,
+    const torch::Tensor& w2_weight_scale,
+    const std::optional<torch::Tensor>& w13_weight_scale_second,
+    const std::optional<torch::Tensor>& w2_weight_scale_second,
+    const std::optional<torch::Tensor>& w13_scale_bias,
+    const std::optional<torch::Tensor>& w2_scale_bias,
+    int64_t group_size,
+    bool pack_weight_to_int32);
+
+torch::Tensor causal_conv1d(const torch::Tensor& x,
+                            const torch::Tensor& weight,
+                            const torch::Tensor& conv_state,
+                            const std::optional<torch::Tensor>& bias_opt,
+                            const torch::IntArrayRef query_start_loc_opt,
+                            const torch::IntArrayRef cache_indices_opt,
+                            const torch::IntArrayRef initial_state_mode_opt,
+                            const torch::IntArrayRef num_accepted_tokens_opt,
+                            int64_t activation_mode,
+                            int64_t pad_slot_id,
+                            int64_t run_mode);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> causal_conv1d_qkv(
+    const torch::Tensor& x,
+    const torch::Tensor& weight,
+    const torch::Tensor& conv_state,
+    const torch::IntArrayRef query_start_loc_opt,
+    const torch::IntArrayRef cache_indices_opt,
+    const torch::IntArrayRef initial_state_mode_opt,
+    int64_t num_qk_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim);
+
+void causal_conv1d_out(const torch::Tensor& output,
+                       const torch::Tensor& x,
+                       const torch::Tensor& weight,
+                       const torch::Tensor& conv_state,
+                       const std::optional<torch::Tensor>& bias_opt,
+                       const torch::IntArrayRef query_start_loc_opt,
+                       const torch::IntArrayRef cache_indices_opt,
+                       const torch::IntArrayRef initial_state_mode_opt,
+                       const torch::IntArrayRef num_accepted_tokens_opt,
+                       int64_t activation_mode,
+                       int64_t pad_slot_id,
+                       int64_t run_mode);
+
+// MegaMoe dispatch-quant modes and the op's own dtype codes shared between the
+// kernel implementation and its op registration. These dtype codes are the
+// MegaMoe operator's own encoding, not aclDataType values (e.g. the bf16 code
+// 28 differs from ACL_BF16 == 27), so they must not be replaced with SDK enums.
+inline constexpr int64_t kMegaMoeDispatchQuantModeNone = 0;
+inline constexpr int64_t kMegaMoeDispatchQuantModeDynamic = 2;
+inline constexpr int64_t kMegaMoeCombineQuantModeNone = 0;
+inline constexpr int64_t kMegaMoeDtypeInt8 = 2;
+inline constexpr int64_t kMegaMoeDtypeBFloat16 = 28;
+
+bool has_mega_moe();
+
+std::tuple<torch::Tensor, torch::Tensor> apply_npu_mega_moe(
+    const torch::Tensor& context,
+    const torch::Tensor& x,
+    const torch::Tensor& topk_ids,
+    const torch::Tensor& topk_weights,
+    const torch::TensorList weight1,
+    const torch::TensorList weight2,
+    int64_t moe_expert_num,
+    int64_t ep_world_size,
+    int64_t ccl_buffer_size,
+    const std::optional<torch::TensorList>& weight_scales1 = std::nullopt,
+    const std::optional<torch::TensorList>& weight_scales2 = std::nullopt,
+    const std::optional<torch::TensorList>& bias1 = std::nullopt,
+    const std::optional<torch::TensorList>& bias2 = std::nullopt,
+    const std::optional<torch::Tensor>& x_active_mask = std::nullopt,
+    int64_t max_recv_token_num = 0,
+    int64_t dispatch_quant_mode = 0,
+    int64_t combine_quant_mode = 0,
+    const std::string& comm_alg = "",
+    int64_t num_max_tokens_per_rank = 0,
+    const std::string& activation = "swiglu",
+    float activation_clamp = std::numeric_limits<float>::max(),
+    int64_t dispatch_quant_out_dtype = 0,
+    int64_t topo_type = 0,
+    int64_t rank_num_per_server = 2);
+
+}  // namespace xllm::kernel::npu

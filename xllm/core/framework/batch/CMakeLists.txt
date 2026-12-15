@@ -1,0 +1,44 @@
+include(cc_binary)
+include(cc_library)
+
+cc_library(
+  NAME
+    decode_input_builder
+  HDRS
+    decode_input_builder.h
+  SRCS
+    decode_input_builder.cpp
+  DEPS
+    :model
+    :common
+    :util
+    glog::glog
+    torch
+)
+
+cc_library(
+  NAME
+    batch
+  HDRS
+    dit_batch.h
+    encode_batch.h
+    batch.h
+    batch_factory.h
+    batch_input_builder.h
+  SRCS
+    dit_batch.cpp
+    encode_batch.cpp
+    batch.cpp
+    batch_factory.cpp
+    batch_input_builder.cpp
+    beam_search.h
+  DEPS
+    :config
+    :request
+    :request_timing
+    :runtime
+    :common
+    :mposition
+    glog::glog
+    xxHash
+)

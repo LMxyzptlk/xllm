@@ -1,0 +1,248 @@
+# Copyright 2026 The xLLM Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.nn as nn
+
+from xllm.python.model_executor.forward_context import ForwardContext, forward_context
+from xllm.python.model_executor.runners.decode_acl_graph import _StaticAttentionMetadata
+from xllm.python.models.deepseek_v4 import DeepseekV4Model
+from xllm.python.models.deepseek_v4_mtp import (
+    DeepseekV4MtpForCausalLM,
+    DeepseekV4MtpLayer,
+    DeepseekV4MtpModel,
+)
+
+
+def _fusion_layer() -> DeepseekV4MtpLayer:
+    layer = DeepseekV4MtpLayer.__new__(DeepseekV4MtpLayer)
+    nn.Module.__init__(layer)
+    layer.cfg = SimpleNamespace(hidden_size=2, hc_mult=2, rms_norm_eps=0.0, hc_eps=0.0)
+    layer.enorm = nn.Identity()
+    layer.hnorm = nn.Identity()
+    layer.e_proj = nn.Identity()
+    layer.h_proj = nn.Identity()
+    return layer
+
+
+@pytest.mark.parametrize(
+    ("previous_hidden", "expected"),
+    [
+        (
+            torch.tensor([[10.0, 20.0, 30.0, 40.0]]),
+            torch.tensor([[[11.0, 22.0], [31.0, 42.0]]]),
+        ),
+        (
+            torch.tensor([[10.0, 20.0]]),
+            torch.tensor([[[11.0, 22.0], [11.0, 22.0]]]),
+        ),
+    ],
+)
+def test_mtp_fuses_target_hidden_layouts(
+    previous_hidden: torch.Tensor,
+    expected: torch.Tensor,
+) -> None:
+    fused = _fusion_layer()._fuse_hidden_states(torch.tensor([[1.0, 2.0]]), previous_hidden)
+
+    torch.testing.assert_close(fused, expected)
+
+
+def test_mtp_rejects_unknown_hidden_width() -> None:
+    with pytest.raises(ValueError, match=r"hc_mult \* hidden_size \(4\), but got 3"):
+        _fusion_layer()._fuse_hidden_states(torch.ones(1, 2), torch.ones(1, 3))
+
+
+def test_target_and_mtp_hc_merge_match_independent_reference() -> None:
+    cfg = SimpleNamespace(rms_norm_eps=1e-6, hc_eps=1e-6)
+    hidden = torch.arange(24, dtype=torch.bfloat16).reshape(2, 3, 4)
+    head_fn = torch.arange(36, dtype=torch.float32).reshape(3, 12) / 32
+    head_base = torch.tensor([-0.25, 0.0, 0.25], dtype=torch.float32)
+    head_scale = torch.tensor([0.5], dtype=torch.float32)
+
+    target = DeepseekV4Model.__new__(DeepseekV4Model)
+    nn.Module.__init__(target)
+    target.cfg = cfg
+    target.hc_head_fn = nn.Parameter(head_fn.clone())
+    target.hc_head_base = nn.Parameter(head_base.clone())
+    target.hc_head_scale = nn.Parameter(head_scale.clone())
+
+    draft = DeepseekV4MtpLayer.__new__(DeepseekV4MtpLayer)
+    nn.Module.__init__(draft)
+    draft.cfg = cfg
+    draft.hc_head_fn = nn.Parameter(head_fn.clone())
+    draft.hc_head_base = nn.Parameter(head_base.clone())
+    draft.hc_head_scale = nn.Parameter(head_scale.clone())
+
+    hidden_float = hidden.to(torch.float32)
+    flattened = hidden_float.flatten(-2, -1)
+    reciprocal_rms = torch.rsqrt(flattened.square().mean(-1, keepdim=True) + cfg.rms_norm_eps)
+    mixes = flattened @ head_fn.transpose(0, 1)
+    weights = torch.sigmoid(mixes * reciprocal_rms * head_scale + head_base) + cfg.hc_eps
+    expected = (weights.unsqueeze(-1) * hidden_float).sum(-2).to(hidden.dtype)
+
+    torch.testing.assert_close(target._hc_head(hidden), expected)
+    torch.testing.assert_close(draft._merge_hc_hidden(hidden), expected)
+
+
+def test_mtp_decoder_layer_loader_uses_projection_loader_contract() -> None:
+    """The MTP decoder loader applies the shared V4 projection mapping."""
+    checkpoint_prefix = "mtp.0."
+    attention_prefix = checkpoint_prefix + "attn."
+    tensors = {
+        attention_prefix + "wq_a.weight": torch.full((128, 128), 7, dtype=torch.int8),
+        attention_prefix + "wq_a.weight_scale": torch.empty(128, 1),
+        attention_prefix + "wq_b.weight": torch.empty(128, 128, dtype=torch.int8),
+        attention_prefix + "wq_b.weight_scale": torch.empty(128, 1),
+        attention_prefix + "wkv.weight": torch.empty(128, 128, dtype=torch.int8),
+        attention_prefix + "wkv.weight_scale": torch.empty(128, 1),
+        attention_prefix + "wo_a.weight": torch.empty(128, 128),
+        attention_prefix + "wo_b.weight": torch.empty(128, 128),
+        attention_prefix + "q_norm.weight": torch.empty(128),
+        attention_prefix + "kv_norm.weight": torch.empty(128),
+        checkpoint_prefix + "attn_norm.weight": torch.empty(128),
+        checkpoint_prefix + "ffn_norm.weight": torch.empty(128),
+        checkpoint_prefix + "hc_attn_fn": torch.empty(1),
+        checkpoint_prefix + "hc_attn_scale": torch.empty(1),
+        checkpoint_prefix + "hc_attn_base": torch.empty(1),
+        checkpoint_prefix + "hc_ffn_fn": torch.empty(1),
+        checkpoint_prefix + "hc_ffn_scale": torch.empty(1),
+        checkpoint_prefix + "hc_ffn_base": torch.empty(1),
+        checkpoint_prefix + "ffn.gate_proj.weight": torch.empty(128, 128, dtype=torch.int8),
+        checkpoint_prefix + "ffn.up_proj.weight": torch.empty(128, 128, dtype=torch.int8),
+        checkpoint_prefix + "ffn.down_proj.weight": torch.empty(128, 128, dtype=torch.int8),
+        checkpoint_prefix + "ffn.gate_proj.weight_scale": torch.empty(128, 1),
+        checkpoint_prefix + "ffn.up_proj.weight_scale": torch.empty(128, 1),
+        checkpoint_prefix + "ffn.down_proj.weight_scale": torch.empty(128, 1),
+        checkpoint_prefix + "ffn.gate_proj.weight_offset": torch.empty(128, 1),
+        checkpoint_prefix + "ffn.up_proj.weight_offset": torch.empty(128, 1),
+        checkpoint_prefix + "ffn.down_proj.weight_offset": torch.empty(128, 1),
+    }
+    copied: dict[str, torch.Tensor] = {}
+    loader = SimpleNamespace(
+        has=tensors.__contains__,
+        load_tensor=tensors.__getitem__,
+        shard=lambda tensor, dim: tensor,
+        copy_in=copied.__setitem__,
+    )
+    attention = nn.Module()
+    attention.indexer = None
+    attention.attn_sink_loaded = False
+    attention.process_weights_after_loading = lambda: None
+    mlp = nn.Module()
+    mlp.process_weights_after_loading = lambda: None
+    layer = nn.Module()
+    layer.self_attn = attention
+    layer.mlp = mlp
+    owner = DeepseekV4MtpForCausalLM.__new__(DeepseekV4MtpForCausalLM)
+    nn.Module.__init__(owner)
+    owner.cfg = SimpleNamespace(n_heads=1, tp_size=1, tp_rank=0, uses_mx_formats=False)
+    owner.model = nn.Module()
+    owner.model.layers = nn.ModuleList([layer])
+
+    DeepseekV4MtpForCausalLM._load_dsv4_decoder_layer(
+        owner,
+        loader,
+        checkpoint_prefix,
+        "model.layers.0.",
+        0,
+    )
+
+    torch.testing.assert_close(
+        copied["model.layers.0.self_attn.q_a_proj.weight"],
+        tensors[attention_prefix + "wq_a.weight"],
+    )
+    torch.testing.assert_close(
+        copied["model.layers.0.mlp.gate_up_proj.weight"],
+        torch.cat(
+            [
+                tensors[checkpoint_prefix + "ffn.gate_proj.weight"],
+                tensors[checkpoint_prefix + "ffn.up_proj.weight"],
+            ]
+        ),
+    )
+
+
+def test_mtp_forward_uses_dummy_flag_from_graph_metadata() -> None:
+    class Embedding(nn.Module):
+        def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+            return torch.ones((input_ids.shape[0], 2))
+
+    class Layer(nn.Module):
+        def forward(
+            self,
+            inputs_embeds: torch.Tensor,
+            previous_hidden_states: torch.Tensor,
+            positions: torch.Tensor,
+            cos_sin_cache: torch.Tensor,
+            input_ids: torch.Tensor | None = None,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            del positions, cos_sin_cache, input_ids
+            assert previous_hidden_states.dtype == torch.float32
+            assert torch.count_nonzero(previous_hidden_states) == 0
+            return inputs_embeds, previous_hidden_states.reshape(-1, 2, 2)
+
+    class Norm(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(torch.ones(2), requires_grad=False)
+
+        def forward(
+            self,
+            hidden: torch.Tensor,
+            residual: torch.Tensor | None,
+        ) -> torch.Tensor:
+            del residual
+            return hidden
+
+    model = DeepseekV4MtpModel.__new__(DeepseekV4MtpModel)
+    nn.Module.__init__(model)
+    model.cfg = SimpleNamespace(
+        compress_ratios=(1,),
+        cp_size=1,
+        hc_mult=2,
+        hidden_size=2,
+    )
+    model.embed_tokens = Embedding()
+    model.layers = nn.ModuleList([Layer()])
+    model.norm = Norm()
+    model.rotary = SimpleNamespace(cos_sin_cache=torch.empty(0))
+    model.compress_rotary_c4 = SimpleNamespace(cos_sin_cache=torch.empty(0))
+    model.compress_rotary_c128 = SimpleNamespace(cos_sin_cache=torch.empty(0))
+    model.attach_rope_tables_to_backend = lambda *_args, **_kwargs: None
+    metadata = _StaticAttentionMetadata(
+        slot_mapping=torch.zeros(1, dtype=torch.int32),
+        paged_kv_indptr=torch.zeros(2, dtype=torch.int32),
+        paged_kv_indices=torch.zeros(1, dtype=torch.int32),
+        paged_kv_last_page_len=torch.ones(1, dtype=torch.int32),
+        is_dummy=True,
+    )
+    backend = SimpleNamespace(
+        reset_forward=lambda _metadata: None,
+        prepare_dsa_metadata_for_forward=lambda _metadata: None,
+        select_dsa_layer_rope=lambda *_args: None,
+    )
+
+    with forward_context(ForwardContext(backend, torch.device("cpu"), metadata, [])):
+        hidden, aux_hidden = model(
+            torch.tensor([1], dtype=torch.int32),
+            torch.tensor([0], dtype=torch.int32),
+            None,
+        )
+
+    assert hidden.shape == (1, 2)
+    assert aux_hidden.shape == (1, 4)
+    assert torch.count_nonzero(aux_hidden) == 0

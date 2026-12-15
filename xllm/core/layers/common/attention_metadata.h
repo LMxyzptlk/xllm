@@ -1,0 +1,269 @@
+/* Copyright 2025-2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#pragma once
+
+#include <torch/torch.h>
+
+#include <vector>
+
+#if defined(USE_CUDA)
+#include <tvm/ffi/container/array.h>
+namespace ffi = tvm::ffi;
+#endif
+
+#include <memory>
+#include <optional>
+#include <string>
+
+#include "dsa_metadata.h"
+#include "layers/common/kv_shard_batch_metadata.h"
+
+#if defined(USE_NPU)
+namespace xllm::npu {
+class AclGraphTaskUpdateContext;
+}
+#endif
+
+namespace xllm {
+class GraphEagerContext;
+}
+
+namespace xllm::layer {
+
+struct ExpandedDecodeMetadata {
+  bool enabled = false;
+  torch::Tensor kv_seq_lens;
+  torch::Tensor block_table;
+  torch::Tensor paged_kv_indptr;
+  torch::Tensor paged_kv_indices;
+  torch::Tensor paged_kv_last_page_len;
+  torch::Tensor paged_attention_tiling_data;
+  torch::Tensor kv_seq_lens_host;
+  std::vector<int32_t> kv_seq_lens_host_vec;
+};
+
+struct KPoolBatchMetadata {
+  std::vector<int32_t> q_seq_lens;
+  std::vector<int32_t> kv_seq_lens;
+  torch::Tensor row_batch;
+  torch::Tensor query_starts;
+  torch::Tensor block_table;
+  torch::Tensor tail_indices;
+  int64_t max_kv_len = 0;
+};
+
+#if defined(USE_NPU)
+struct MegaGdnPrefillIndicesKey {
+  torch::Device device;
+  int64_t batch_size;
+  int64_t num_slots;
+  int64_t checkpoint_stride;
+  std::vector<int32_t> linear_state_ids;
+  std::vector<int64_t> linear_state_validity_mask;
+  std::vector<int32_t> linear_state_read_ids;
+};
+
+struct MegaGdnPrefillIndicesCache {
+  torch::Tensor conv_read;
+  torch::Tensor conv_write;
+  torch::Tensor ssm_read;
+  torch::Tensor ssm_write;
+  MegaGdnPrefillIndicesKey key;
+  int64_t device_tensor_materializations;
+};
+#endif
+#if defined(USE_CUDA)
+struct PlanInfo {
+  int32_t layer_id = -1;
+  ffi::Array<int64_t> plan_info;
+  std::string uri;
+};
+
+#endif
+
+#if defined(USE_MUSA)
+namespace musa_pcp {
+struct Context;
+}  // namespace musa_pcp
+
+// FA3 / FlashInfer extras used by MUSA attention and graph replay:
+// CPU host mirrors for plan updates (avoid D2H during capture) and optional
+// shared FA3 scheduler metadata across layers.
+struct Fa3AttentionMetadata {
+  torch::Tensor paged_kv_indptr_host;
+  torch::Tensor paged_kv_indices_host;
+  torch::Tensor paged_kv_last_page_len_host;
+  bool share_fa3_scheduler_metadata = false;
+  mutable torch::Tensor fa3_scheduler_metadata;
+};
+#endif
+
+// AttentionMetadata contains batch-level information shared across all
+// attention layers. It is built once at the beginning of model forward pass and
+// reused by all layers. This avoids redundant computation and memory allocation
+// for metadata that is identical across layers (e.g., sequence lengths, paged
+// KV cache indices, plan_info). Use
+// AttentionMetadataBuilder to build instances from ModelInputParams.
+struct AttentionMetadata {
+  torch::Tensor q_cu_seq_lens;
+  torch::Tensor kv_cu_seq_lens;
+  torch::Tensor kv_seq_lens;
+  torch::Tensor q_seq_lens;
+  std::vector<int32_t> kv_seq_lens_vec;
+  std::vector<int32_t> q_seq_lens_vec;
+  torch::Tensor block_table;
+  torch::Tensor slot_mapping;
+  // Stable per-sequence slot ids for model-owned recurrent state.
+  torch::Tensor linear_state_indices;
+  // Optional source slots prepared by models supporting distinct state I/O.
+  // Undefined means the caller consumes the destination slots.
+  torch::Tensor linear_state_read_indices;
+  // Physical cache rows derived from linear_state_indices ("logical slot x
+  // checkpoint_stride", rebased to 2D for spec-verify). The model derives it
+  // once per forward and every recurrent-state layer consumes the same tensor;
+  // undefined means a layer derives it locally for that call.
+  torch::Tensor derived_linear_state_indices;
+  std::vector<int32_t> kpool_query_lens;
+  std::shared_ptr<const KPoolBatchMetadata> kpool_batch_metadata;
+  // Cache-shard derivations are immutable batch data shared by all layers.
+  std::shared_ptr<const KVShardBatchMetadata> kv_shard_batch_metadata;
+  int64_t max_query_len;
+  int64_t max_seq_len;
+  int64_t total_kv_len = 0;
+  std::string compute_dtype;
+  bool is_prefill;
+  bool is_chunked_prefill;
+  bool is_mixed = false;
+  // Run prefill attention without writing key/value tensors to paged cache.
+  bool prefill_without_cache = false;
+  bool is_dummy;
+  // Whether to apply causal mask. Default: true.
+  bool is_causal = true;
+  // Optional non-causal prefill window for backends that consume it.
+  // An absent window preserves the backend's existing masking behavior.
+  std::optional<int32_t> non_causal_window_right;
+#if defined(USE_DCU)
+  bool use_dense_flash_attention = false;
+#endif
+
+  // Spec-verify ACL graph can run full attention as expanded decode while GDN
+  // layers keep the original spec-verify metadata.
+  ExpandedDecodeMetadata expanded_decode;
+  // Shared by NPU ACL graph and MUSA FlashInfer expanded-decode routing.
+  bool is_spec_verify = false;
+  // DFlash-family proposal attention mode for this batch. Distinct from target
+  // spec-verify; false means the ordinary attention path.
+  bool use_dflash_proposal_attention = false;
+
+  // for mrope
+  torch::Tensor mrope_cos;
+  torch::Tensor mrope_sin;
+
+  // for flashinfer
+  // Index pointer for paged KV cache, similar to row_splits in ragged tensor.
+  // paged_kv_indptr[i] is the start index of sequence i in paged_kv_indices,
+  // paged_kv_indptr[i+1] is the end index (exclusive). paged_kv_indptr[0] = 0.
+  // Shape: [batch_size + 1]. Type: int32.
+  torch::Tensor paged_kv_indptr;
+  // Page indices (block IDs) of the paged KV cache for all sequences.
+  // Contains all block/page IDs used by all sequences, flattened into a 1D
+  // array. Shape: [total_num_blocks]. Type: int32.
+  torch::Tensor paged_kv_indices;
+  // Number of valid entries in the last page of each sequence in the paged KV
+  // cache. Since pages are fixed-size (block_size), the last page may be
+  // partially filled. Shape: [batch_size]. Type: int32.
+  torch::Tensor paged_kv_last_page_len;
+  // Query/Output index pointer tensor for decode mode with tensor core.
+  // Similar to row_splits in ragged tensor: cumulative sum of sequence lengths.
+  // qo_indptr[i] is the start index of sequence i in the packed query/output
+  // tensor, qo_indptr[i+1] is the end index (exclusive). qo_indptr[0] = 0,
+  // qo_indptr[batch_size] = total_tokens. Shape: [batch_size + 1]. Type: int32.
+  // Used when use_tensor_core=true. If not defined (use .defined() to check),
+  // will be created internally in batch_decode.
+  std::optional<torch::Tensor> qo_indptr;
+  // FlashInfer execution plan information for attention computation.
+  // Contains kernel URI and plan tensor that specifies how to execute the
+  // attention kernel. Only updated at layer 0 (shared across all layers). The
+  // plan_info tensor contains pre-computed execution parameters optimized for
+  // the current batch configuration.
+#if defined(USE_CUDA)
+  std::shared_ptr<PlanInfo> plan_info;
+#endif
+  // for CUDA graph - CPU tensors for plan_info update (avoid .to(CPU) during
+  // graph capture) torch::Tensor q_cu_seq_lens_host;      // Prefill mode:
+  // q_cu_seq_lens on CPU torch::Tensor kv_cu_seq_lens_host;    // Prefill mode:
+  // kv_cu_seq_lens on CPU torch::Tensor paged_kv_indptr_host;    // Decode
+  // mode: paged_kv_indptr on CPU torch::Tensor kv_seq_lens_host;        //
+  // Decode mode (tensor_core) / NPU: kv_seq_lens on CPU for CUDA graph
+  bool enable_cuda_graph = false;
+  // Non-owning context for history-dependent operations between graph segments.
+  GraphEagerContext* eager_context = nullptr;
+
+  // for GDN attention
+  torch::Tensor chunk_indices;
+  torch::Tensor batch;
+  torch::Tensor token_block_offset;
+  // Per-sequence recurrent-state validity for prefill/chunked-prefill only.
+  // Decode advances already-initialized states selected by linear state ids.
+  torch::Tensor has_initial_states;
+  int32_t tot = 0;
+
+  // custom attention mask
+  torch::Tensor attn_mask;
+
+  // DeepSeek V4 sparse attention metadata (optional).
+  // Built by DSAMetadataBuilder and shared across all layers.
+  std::shared_ptr<DSAMetadata> dsa_metadata;
+
+#if defined(USE_MUSA)
+  Fa3AttentionMetadata fa3_metadata;
+  // Set only on the per-rank metadata of a context-parallel prefill.
+  musa_pcp::Context* pcp_context = nullptr;
+  // Set (in build_context) when this metadata drives a PCP prefill whose K/V
+  // rows musa_pcp::exchange_kv() writes before each layer's attention forward.
+  // FlashInfer reads it to skip its own reshape_paged_cache and avoid a
+  // double-write; non-PCP metadata keeps it false and stores normally.
+  bool kv_cache_written = false;
+#endif
+
+#if defined(USE_NPU)
+  // Lazily materialized by the first Qwen3.5 GDN Prefill layer and shared by
+  // subsequent GDN layers within this model forward.
+  mutable std::optional<MegaGdnPrefillIndicesCache> mega_gdn_prefill_indices;
+
+  // for npu
+  std::shared_ptr<npu::AclGraphTaskUpdateContext> acl_graph_task_update_context;
+  torch::Tensor q_seq_lens_host;
+  torch::Tensor kv_seq_lens_host;
+  // For ACL graph execution - fixed-address device tiling data for
+  // CustomPagedAttention replay.
+  torch::Tensor paged_attention_tiling_data;
+  // Pre-computed attention mask for npu_fused_infer_attention.
+  torch::Tensor fia_attn_mask;
+  // Optional FIA band-mode overrides. Negative values retain the default
+  // causal/full-attention behavior selected by AttentionImpl.
+  int64_t fia_sparse_mode = -1;
+  int64_t fia_pre_tokens = -1;
+  int64_t fia_next_tokens = -1;
+  // Host vectors for npu_fused_infer_attention (kernel requires host memory).
+  std::vector<int64_t> q_cu_seq_lens_host_vec;
+  std::vector<int64_t> kv_cu_seq_lens_host_vec;
+  // Non-cumulative per-sequence lengths for chunked_prefill mode.
+  std::vector<int64_t> kv_seq_lens_host_vec;
+#endif
+};
+
+}  // namespace xllm::layer

@@ -1,0 +1,54 @@
+include(cc_library)
+
+
+add_subdirectory(profile)
+
+cc_library(
+  NAME
+    scheduler
+  HDRS
+    scheduler_policy.h
+    linear_prefix_admission_policy.h
+    decode_admission.h
+    zero_eviction_scheduler.h
+    continuous_scheduler.h
+    disagg_pd_scheduler.h
+    async_response_processor.h
+    scheduler.h
+    dynamic_batch_scheduler.h
+    dit_scheduler.h
+    encode_scheduler.h
+    scheduler_factory.h
+    request_priority_queue.h
+    perf_model.h
+  SRCS
+    scheduler_policy.cpp
+    linear_prefix_admission_policy.cpp
+    decode_admission.cpp
+    prefill_first_policy.cpp
+    decode_first_policy.cpp
+    unified_policy.cpp
+    zero_eviction_scheduler.cpp
+    continuous_scheduler.cpp
+    disagg_pd_scheduler.cpp
+    async_response_processor.cpp
+    dynamic_batch_scheduler.cpp
+    dit_scheduler.cpp
+    scheduler_factory.cpp
+    perf_model.cpp
+  DEPS
+    :batch
+    :distributed_runtime
+    :hierarchy_cache_coordinator
+    :observability
+    :request
+    :runtime
+    :profile
+    :pd_topology_guard
+    :util
+    glog::glog
+    Folly::folly
+    absl::strings
+    absl::time
+    absl::synchronization
+)

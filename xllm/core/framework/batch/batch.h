@@ -1,0 +1,231 @@
+/* Copyright 2025-2026 The xLLM Authors.
+Copyright 2024 The ScaleLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#pragma once
+
+#include <absl/time/clock.h>
+#include <absl/time/time.h>
+#include <torch/torch.h>
+
+#include <functional>
+#include <limits>
+#include <optional>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "core/framework/multimodal/mm_data.h"
+#include "framework/batch/batch_forward_type.h"
+#include "framework/request/request.h"
+#include "framework/request/sequence.h"
+#include "framework/request/sequences_group.h"
+#include "runtime/forward_params.h"
+#include "util/threadpool.h"
+
+namespace xllm {
+
+struct ModelArgs;
+class PreparedForwardInput;
+
+constexpr uint64_t UNINITIALIZED_BATCH_ID = 0x0;
+
+class Batch {
+ public:
+  Batch() = default;
+
+  Batch(Sequence* sequence);
+  Batch(const std::vector<Sequence*>& sequences);
+
+  void add(Sequence* sequence,
+           uint32_t allowed_max_token = std::numeric_limits<uint32_t>::max());
+
+  void add(const std::vector<Sequence*>& sequences);
+
+  void add(SequencesGroup* sequence_group);
+
+  void update_forward_type(Sequence* sequence);
+
+  void set_swap_block_transfer_infos(
+      std::vector<BlockTransferInfo> swap_block_transfer_infos) {
+    swap_block_transfer_infos_ = std::move(swap_block_transfer_infos);
+  }
+
+  // Assign a process-wide ID once, before the scheduler or KV restore uses it.
+  void set_batch_id();
+
+  // Preserve the formation decision until dispatch, including across DP ranks.
+  void select_for_batch_log() { selected_for_batch_log_ = true; }
+  bool selected_for_batch_log() const { return selected_for_batch_log_; }
+
+  uint64_t batch_id() const { return batch_id_; }
+
+  void require_host_restore() { requires_host_restore_ = true; }
+  bool requires_host_restore() const { return requires_host_restore_; }
+
+  void add_inflight_blocks(std::vector<Block> blocks) {
+    if (blocks.empty()) {
+      return;
+    }
+    inflight_blocks_.insert(inflight_blocks_.end(),
+                            std::make_move_iterator(blocks.begin()),
+                            std::make_move_iterator(blocks.end()));
+  }
+
+  const std::vector<Block>& inflight_blocks() const { return inflight_blocks_; }
+
+  // get the number of sequences in the batch
+  size_t size() const { return sequences_.size(); }
+  bool empty() const { return sequences_.empty() && sequence_groups_.empty(); }
+
+  Sequence* operator[](size_t i) { return sequences_[i]; }
+
+  // prepare forward inputs
+  ForwardInput prepare_forward_input(
+      uint32_t num_decoding_tokens,
+      uint32_t min_decoding_batch_size,
+      const ModelArgs& args,
+      int32_t cp_size = 1,
+      std::string_view speculative_algorithm = {});
+
+  // Prepare ForwardInput for distributed transport.
+  ForwardInput prepare_forward_input(
+      const ModelArgs& args,
+      ThreadPool* thread_pool,
+      int32_t cp_size = 1,
+      std::string_view speculative_algorithm = {});
+
+  // Prepare on a candidate Batch; commit only after all ranks pass capacity.
+  // This updates the candidate's ordering/output targets. Its input may contain
+  // metadata-only multimodal tensors and must not be dispatched before commit.
+  PreparedForwardInput prepare_forward_input_candidate(
+      const ModelArgs& args,
+      ThreadPool* thread_pool,
+      int32_t cp_size = 1,
+      std::string_view speculative_algorithm = {});
+  ForwardInput commit_forward_input(PreparedForwardInput prepared);
+
+  // Record the exact scheduled token ranges in the committed ForwardInput. The
+  // next overlap step may advance the Sequence cursors before this result
+  // retires.
+  void record_scheduled_token_ranges(const ForwardInput& input);
+  // Apply the recorded ranges after the worker result is recovered.
+  void update_hbm_token_progress();
+
+  // Preserve each request (including its beams) as one scheduling unit.
+  std::vector<Batch> split_by_request() const;
+
+  // process output
+  //
+  // replace_fake_token:
+  // In the scenario where enable_schedule_overlap is true,
+  // the forward is divided into two stages.
+  // The first stage populates the sequence with a fake token,
+  // and the second stage replaces the previous fake token with a real token.
+  // The boolean parameter `replace_fake_token` indicates
+  // whether the current stage is the second stage.
+  void process_sample_output(const SampleOutput& sample_output,
+                             bool replace_fake_token);
+
+  void process_sample_output(const RawForwardOutput& raw_output,
+                             bool replace_fake_token,
+                             OptionalModelArgsRef model_args = std::nullopt);
+
+  // process output for beam search kernel
+  void process_beam_search_output(const RawForwardOutput& raw_output,
+                                  bool replace_fake_token);
+
+  // Finalize confirmed tokens using the core output batch event, after all
+  // sequence mutations. Explicit timestamps support deterministic tests.
+  void record_core_output(
+      RequestTiming::TimePoint now = RequestTiming::Clock::now());
+  void set_output_observer(std::function<void()> observer) {
+    output_observer_ = std::move(observer);
+  }
+
+  // Refresh sequences_ from sequence_groups_ after beam search processing.
+  void refresh_sequences_from_groups();
+
+  const std::vector<uint32_t>& get_allowed_max_tokens() const {
+    return allowed_max_tokens_;
+  }
+
+  // Get all sequences from either sequences_ or sequence_groups_
+  std::vector<Sequence*> get_sequences();
+  std::vector<Sequence*> get_sequences() const;
+
+ private:
+  struct ScheduledTokenRange {
+    Sequence* sequence = nullptr;
+    size_t begin = 0;
+    size_t end = 0;
+    bool restores_prefix = false;
+    bool prefilling = false;
+  };
+
+  struct OutputTarget {
+    Sequence* sequence = nullptr;
+    size_t sample_id = 0;
+    bool from_sample_slot = false;
+  };
+
+  void stamp_host_restore(ForwardInput& forward_input);
+  void refresh_output_targets();
+  bool update_sequence_state(Sequence* seq, bool replace_fake_token);
+
+  void append_token_for_sequence(Sequence* seq,
+                                 const Token& token,
+                                 int token_idx,
+                                 bool replace_fake_token);
+
+  void process_beam_search();
+  bool has_partial_finished_beam_group() const;
+
+  std::unordered_map<uint32_t, uint32_t> cal_seq_exchange_index(
+      std::vector<uint32_t>& kv_cache_tokens_num);
+
+  void dp_balance_shuffle_seqs();
+
+  std::vector<Sequence*> sequences_;
+  std::vector<Block> inflight_blocks_;
+  // Submitted token ranges awaiting worker-result retirement.
+  std::vector<ScheduledTokenRange> scheduled_token_ranges_;
+  // FixedSteps exposes each internal result batch to the frontend observer.
+  std::function<void()> output_observer_;
+  std::vector<SequencesGroup*> sequence_groups_;
+  std::vector<BlockTransferInfo> swap_block_transfer_infos_;
+
+  // max number of tokens to process for each sequence
+  // default to max value
+  std::vector<uint32_t> allowed_max_tokens_;
+
+  std::vector<torch::Tensor> input_embeddings_vec_;
+
+  // mm_data in the batch
+  std::vector<MMData> mm_data_vec_;
+
+  // Runtime sampling targets that were actually injected for the current
+  // forward pass. Sample requests may contribute multiple targets per
+  // sequence.
+  std::vector<OutputTarget> output_targets_;
+
+  BatchForwardType batch_forward_type_;
+
+  bool selected_for_batch_log_ = false;
+  uint64_t batch_id_ = UNINITIALIZED_BATCH_ID;
+  bool requires_host_restore_ = false;
+};
+
+}  // namespace xllm

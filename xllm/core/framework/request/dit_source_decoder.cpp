@@ -1,0 +1,294 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include "framework/request/dit_source_decoder.h"
+
+#include <glog/logging.h>
+
+#include <cstdint>
+#include <optional>
+#include <string_view>
+#include <utility>
+
+#include "butil/base64.h"
+#include "core/common/metrics.h"
+#include "core/framework/multimodal/mm_codec.h"
+#include "core/util/threadpool.h"
+#include "core/util/timer.h"
+
+namespace xllm {
+
+std::optional<TensorParameters> proto_to_tensor_parameters(
+    const proto::Tensor& proto_tensor) {
+  TensorParameters parameters;
+  for (const auto& [name, proto_parameter] : proto_tensor.parameters()) {
+    if (name == "is_binary" || name == "offset" || name == "len") {
+      continue;
+    }
+    const int32_t value_count =
+        static_cast<int32_t>(proto_parameter.has_bool_param()) +
+        static_cast<int32_t>(proto_parameter.has_int64_param()) +
+        static_cast<int32_t>(proto_parameter.has_string_param()) +
+        static_cast<int32_t>(proto_parameter.has_double_param()) +
+        static_cast<int32_t>(proto_parameter.has_uint64_param()) +
+        static_cast<int32_t>(proto_parameter.int64_tensor_param_size() > 0);
+    if (value_count != 1) {
+      LOG(ERROR) << "Tensor parameter must contain exactly one value: " << name;
+      return std::nullopt;
+    }
+    if (proto_parameter.has_bool_param()) {
+      parameters.emplace(name, proto_parameter.bool_param());
+    } else if (proto_parameter.has_int64_param()) {
+      parameters.emplace(name, proto_parameter.int64_param());
+    } else if (proto_parameter.has_string_param()) {
+      parameters.emplace(name, proto_parameter.string_param());
+    } else if (proto_parameter.has_double_param()) {
+      parameters.emplace(name, proto_parameter.double_param());
+    } else if (proto_parameter.has_uint64_param()) {
+      parameters.emplace(name, proto_parameter.uint64_param());
+    } else {
+      parameters.emplace(
+          name,
+          std::vector<int64_t>(proto_parameter.int64_tensor_param().begin(),
+                               proto_parameter.int64_tensor_param().end()));
+    }
+  }
+  return parameters;
+}
+
+DiTSourceDecoder::DiTSourceDecoder(const BinaryPayload& request_payload,
+                                   bool preserve_image_alpha)
+    : request_payload_(request_payload),
+      preserve_image_alpha_(preserve_image_alpha) {}
+
+ThreadPool& DiTSourceDecoder::thread_pool() {
+  static ThreadPool thread_pool(/*num_threads=*/8,
+                                /*cpu_binding=*/false,
+                                /*pool_name=*/"DiT.media_decode");
+  return thread_pool;
+}
+
+bool DiTSourceDecoder::add_source(const proto::MediaSource& source,
+                                  Status& status) {
+  return add_source(source, source.name(), source.modality(), status);
+}
+
+bool DiTSourceDecoder::add_source(const proto::MediaSource& source,
+                                  std::string name,
+                                  std::string modality,
+                                  Status& status) {
+  if (name.empty() || modality.empty()) {
+    status = Status(StatusCode::INVALID_ARGUMENT,
+                    "media source name and modality must not be empty");
+    return false;
+  }
+  if (modality != "image" && modality != "video" && modality != "audio") {
+    status = Status(StatusCode::INVALID_ARGUMENT,
+                    "modality must be image, video, or audio");
+    return false;
+  }
+  Input input;
+  input.name = std::move(name);
+  input.modality = std::move(modality);
+  if (source.type() == "base64") {
+    input.encoded_data = source.base64();
+  } else if (source.type() == "binary" && source.has_binary()) {
+    const uint64_t offset = source.binary().offset();
+    const uint64_t length = source.binary().length();
+    const uint64_t payload_size = request_payload_.size();
+    if (offset > payload_size || length > payload_size - offset) {
+      status = Status(StatusCode::INVALID_ARGUMENT, "invalid media source");
+      return false;
+    }
+    input.encoding = Encoding::BINARY;
+    input.binary_offset = static_cast<size_t>(offset);
+    input.binary_length = static_cast<size_t>(length);
+  } else {
+    status = Status(StatusCode::INVALID_ARGUMENT, "invalid media source");
+    return false;
+  }
+  inputs_.emplace_back(std::move(input));
+  return true;
+}
+
+bool DiTSourceDecoder::add_sources(
+    const google::protobuf::RepeatedPtrField<proto::MediaSource>& sources,
+    Status& status) {
+  inputs_.reserve(inputs_.size() + sources.size());
+  for (const proto::MediaSource& source : sources) {
+    if (!add_source(source, status)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void DiTSourceDecoder::add_sources(
+    const google::protobuf::RepeatedPtrField<std::string>& sources,
+    std::string_view default_name) {
+  inputs_.reserve(inputs_.size() + sources.size());
+  for (const std::string& source : sources) {
+    inputs_.emplace_back(Input{.name = std::string(default_name),
+                               .modality = "image",
+                               .encoded_data = source});
+  }
+}
+
+bool DiTSourceDecoder::decode(std::vector<MediaNamedTensor>& outputs,
+                              Status& status,
+                              int32_t audio_channels,
+                              int64_t audio_sampling_rate) const {
+  if (inputs_.empty()) {
+    return true;
+  }
+  Timer timer;
+  const auto finish = [&timer](bool success) {
+    MULTI_HISTOGRAM_OBSERVE(dit_input_stage_host_latency_microseconds,
+                            "media_decode",
+                            static_cast<int64_t>(timer.elapsed_microseconds()));
+    MULTI_COUNTER_ADD(
+        dit_input_stage_failures_total, "media_decode", success ? 0 : 1);
+    return success;
+  };
+  std::vector<torch::Tensor> prompt_audio_in_videos(inputs_.size());
+  const IndexedDecodeFn decode_media = [&](size_t index,
+                                           std::string_view modality,
+                                           std::string_view raw_bytes,
+                                           torch::Tensor& tensor,
+                                           TensorParameters& parameters) {
+    if (modality == "audio") {
+      FFmpegAudioDecoder decoder;
+      AudioMetadata metadata;
+      return decoder.decode(
+          raw_bytes, tensor, metadata, audio_sampling_rate, audio_channels);
+    }
+    if (modality == "video") {
+      FFmpegVideoDecoder decoder;
+      VideoMetadata metadata;
+      if (!decoder.decode(raw_bytes, tensor, metadata)) {
+        return false;
+      }
+      parameters.emplace("prompt_video_fps", metadata.fps);
+
+      FFmpegAudioDecoder audio_decoder;
+      AudioMetadata audio_metadata;
+      if (!audio_decoder.decode(raw_bytes,
+                                prompt_audio_in_videos[index],
+                                audio_metadata,
+                                audio_sampling_rate,
+                                audio_channels)) {
+        prompt_audio_in_videos[index] = torch::Tensor();
+      }
+      return true;
+    }
+    if (modality == "image") {
+      OpenCVImageDecoder decoder;
+      return decoder.decode(raw_bytes, tensor, preserve_image_alpha_);
+    }
+    return false;
+  };
+
+  std::vector<MediaNamedTensor> decoded_sources;
+  if (!decode_inputs(decode_media, decoded_sources, status)) {
+    return finish(/*success=*/false);
+  }
+  outputs.reserve(outputs.size() + decoded_sources.size() + inputs_.size());
+  for (size_t index = 0; index < decoded_sources.size(); ++index) {
+    outputs.emplace_back(std::move(decoded_sources[index]));
+    if (prompt_audio_in_videos[index].defined()) {
+      outputs.emplace_back(
+          MediaNamedTensor{.name = "prompt_audio_in_video",
+                           .modality = "audio",
+                           .tensor = std::move(prompt_audio_in_videos[index])});
+    }
+  }
+  return finish(/*success=*/true);
+}
+
+bool DiTSourceDecoder::decode_inputs(const IndexedDecodeFn& decode_fn,
+                                     std::vector<MediaNamedTensor>& outputs,
+                                     Status& status) const {
+  if (inputs_.empty()) {
+    return true;
+  }
+
+  std::vector<torch::Tensor> tensors(inputs_.size());
+  std::vector<TensorParameters> parameters(inputs_.size());
+  std::vector<uint8_t> decoded(inputs_.size(), 0);
+  const auto decode_one = [&](size_t index) {
+    const Input& input = inputs_[index];
+    std::string decoded_bytes;
+    std::string_view raw_bytes;
+    if (input.encoding == Encoding::BASE64) {
+      const butil::StringPiece encoded(input.encoded_data.data(),
+                                       input.encoded_data.size());
+      if (!butil::Base64Decode(encoded, &decoded_bytes)) {
+        return;
+      }
+      raw_bytes = decoded_bytes;
+    } else {
+      const std::optional<std::string_view> payload_view =
+          request_payload_.contiguous_view(input.binary_offset,
+                                           input.binary_length);
+      if (payload_view.has_value()) {
+        raw_bytes = *payload_view;
+      } else {
+        if (!request_payload_.copy_to(
+                input.binary_offset, input.binary_length, decoded_bytes)) {
+          return;
+        }
+        raw_bytes = decoded_bytes;
+      }
+    }
+    if (decode_fn(index,
+                  input.modality,
+                  raw_bytes,
+                  tensors[index],
+                  parameters[index])) {
+      decoded[index] = 1;
+    }
+  };
+
+  if (inputs_.size() == 1) {
+    decode_one(/*index=*/0);
+  } else {
+    TaskGroup tasks(static_cast<int32_t>(inputs_.size()));
+    for (size_t index = 0; index < inputs_.size(); ++index) {
+      thread_pool().schedule(
+          tasks.wrap([&decode_one, index]() { decode_one(index); }));
+    }
+    tasks.wait();
+  }
+
+  for (size_t index = 0; index < inputs_.size(); ++index) {
+    if (decoded[index] == 0) {
+      status = Status(
+          StatusCode::INVALID_ARGUMENT,
+          "failed to decode media source at index " + std::to_string(index));
+      return false;
+    }
+  }
+  outputs.reserve(outputs.size() + inputs_.size());
+  for (size_t index = 0; index < inputs_.size(); ++index) {
+    outputs.emplace_back(
+        MediaNamedTensor{.name = inputs_[index].name,
+                         .modality = inputs_[index].modality,
+                         .tensor = std::move(tensors[index]),
+                         .parameters = std::move(parameters[index])});
+  }
+  return true;
+}
+
+}  // namespace xllm

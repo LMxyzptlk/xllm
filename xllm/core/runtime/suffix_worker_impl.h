@@ -1,0 +1,59 @@
+/* Copyright 2025-2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#pragma once
+
+#include <deque>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "core/framework/speculative/suffix_decoding_cache.h"
+#include "runtime/speculative_worker_impl.h"
+
+namespace xllm {
+
+// Suffix-based speculative decoding worker.
+// Uses a suffix tree cache to generate draft tokens from previously seen
+// patterns, without requiring a separate draft model.
+class SuffixWorkerImpl : public SpeculativeWorkerImpl {
+ public:
+  SuffixWorkerImpl(const ParallelArgs& parallel_args,
+                   const torch::Device& device,
+                   const runtime::Options& options,
+                   WorkerType worker_type = WorkerType::LLM);
+
+  ~SuffixWorkerImpl() override = default;
+
+ protected:
+  ForwardInput update_input_by_last_step_output(ForwardInput& inputs) override;
+
+  std::optional<ForwardOutput> step_prefill(const ForwardInput& input) override;
+  std::optional<ForwardOutput> step_decode(const ForwardInput& inputs) override;
+  std::optional<ForwardOutput> step_empty(const ForwardInput& inputs) override;
+
+ private:
+  void store_prompt_hint(const std::string& request_id,
+                         std::vector<int32_t> hint);
+  void drop_prompt_hint(const std::string& request_id);
+
+ private:
+  SuffixDecodingCache suffix_cache_;
+  bool vlm_target_ = false;
+  std::unordered_map<std::string, std::vector<int32_t>> model_prompt_hints_;
+  std::deque<std::string> model_prompt_hints_order_;
+  std::unordered_set<std::string> suffix_active_decode_req_ids_;
+};
+}  // namespace xllm

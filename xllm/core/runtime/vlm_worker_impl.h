@@ -1,0 +1,110 @@
+/* Copyright 2025-2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#pragma once
+#include <folly/futures/Future.h>
+#include <torch/torch.h>
+
+#include <atomic>
+#include <span>
+#include <string>
+#include <vector>
+
+#include "core/framework/embedding_transfer/embedding_receive_pool.h"
+#include "core/framework/embedding_transfer/embedding_transfer.h"
+#include "executor.h"
+#include "forward_params.h"
+#include "framework/encoder_cache/encoder_cache.h"
+#include "framework/model/causal_vlm.h"
+#include "framework/model/model_args.h"
+#include "framework/model/model_input_params.h"
+#include "framework/quant_args.h"
+#include "framework/state_dict/state_dict.h"
+#include "options.h"
+#include "runtime/worker_impl.h"
+
+namespace xllm {
+
+class VLMWorkerImpl : public WorkerImpl {
+ public:
+  enum class ForwardSyncPolicy : int8_t {
+    LEGACY = 0,
+    NO_SYNC,
+  };
+
+  VLMWorkerImpl(const ParallelArgs& parallel_args,
+                const torch::Device& device,
+                const runtime::Options& options);
+
+  ~VLMWorkerImpl() override;
+  EmbeddingReceivePreparation prepare_embedding_receive(
+      const std::string& attach_id,
+      uint32_t quarantine_ttl_ms,
+      std::vector<EmbeddingReceiveItem> items) override;
+  void free_embedding_receive(const std::string& attach_id,
+                              bool immediate) override;
+  bool init_embedding_resources() override;
+  bool shutdown_embedding_resources() override;
+
+  // initialize model, cache manager. blocking call
+  bool init_model(ModelContext& context) override;
+
+  std::optional<ForwardOutput> step(const ForwardInput& input) override;
+
+  std::vector<std::vector<int32_t>> get_prompt_lookup_hints() override;
+
+ protected:
+  std::optional<ForwardOutput> step_for_schedule_overlap(
+      ForwardInput& input) override;
+  ForwardInput update_input_by_last_step_output_for_schedule_overlap(
+      ForwardInput& input) override;
+
+ private:
+  EmbeddingReceivePool* ready_pool();
+
+  void attach_received_embeddings(ForwardInput& input) override;
+
+  std::vector<torch::Tensor> rebuild_received_embeddings(
+      std::span<const EmbeddingReceivePool::Shard> shards);
+
+  // Execute forward + sampling on the given compute stream without a host-side
+  // synchronize, recording a ready event for cross-step dependency. Shared by
+  // the schedule-overlap decode fast path.
+  std::optional<ForwardOutput> execute_no_sync_on_stream(
+      const ForwardInput& input,
+      Stream& compute_stream,
+      bool record_ready_event);
+
+  std::optional<ForwardOutput> execute_no_sync_on_stream(
+      const ForwardInput& input,
+      Stream& compute_stream) override;
+
+  std::optional<ForwardOutput> step_internal(
+      const ForwardInput& input,
+      ForwardSyncPolicy sync_policy = ForwardSyncPolicy::LEGACY,
+      bool record_ready_event = true);
+
+  MMSideOutputCache mm_side_output_cache_{/*max_size=*/64 * 1024 * 1024};
+
+  std::unique_ptr<EmbeddingReceivePool> embedding_receive_pool_;
+  std::atomic<bool> embedding_receive_ready_{false};
+
+  // Rebuilt [rows, hidden] embeddings keyed by attach id and multimodal item
+  // index. The receive slab returns right after AllGather, so entries survive
+  // until the item's last chunk runs or Free releases the receive.
+  ReceivedEmbeddingCache received_embeddings_;
+};
+
+}  // namespace xllm

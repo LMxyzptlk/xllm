@@ -1,0 +1,185 @@
+/* Copyright 2025-2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#pragma once
+
+#include <glog/logging.h>
+#include <google/protobuf/util/json_util.h>
+
+#include <memory>
+#include <nlohmann/json.hpp>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+#include "api_service/stream_tool_args.h"
+#include "chat.pb.h"
+#include "common.pb.h"
+#include "core/common/types.h"
+#include "core/framework/chat_template/thinking_mode_resolver.h"
+#include "core/framework/config/service_config.h"
+#include "core/framework/request/request_output.h"
+#include "core/framework/request/usage.h"
+#include "function_call/function_call.h"
+
+namespace xllm {
+namespace api_service {
+
+// Force-include mode mirrors vLLM: the server policy wins over the request
+// value, including an explicit false, while the default still requires the
+// client to request final usage explicitly.
+template <typename RequestType>
+inline bool should_include_usage(const RequestType& request) {
+  return ServiceConfig::get_instance().enable_force_include_usage() ||
+         (request.has_stream_options() &&
+          request.stream_options().include_usage());
+}
+
+inline void set_proto_usage(proto::Usage* proto_usage,
+                            const xllm::Usage& usage) {
+  CHECK(proto_usage != nullptr);
+  proto_usage->set_prompt_tokens(usage.num_prompt_tokens);
+  proto_usage->set_completion_tokens(usage.num_generated_tokens);
+  proto_usage->set_total_tokens(usage.num_total_tokens);
+  auto* prompt_tokens_details = proto_usage->mutable_prompt_tokens_details();
+  prompt_tokens_details->set_cached_tokens(usage.num_cached_tokens);
+  prompt_tokens_details->set_audio_tokens(0);
+
+  auto* completion_tokens_details =
+      proto_usage->mutable_completion_tokens_details();
+  completion_tokens_details->set_reasoning_tokens(0);
+  completion_tokens_details->set_audio_tokens(0);
+}
+
+// A terminal trace carries usage even when the separate SSE usage was omitted.
+inline void set_response_trace(proto::RequestTraceResponse* trace,
+                               const RequestOutput& output) {
+  *trace->mutable_engine() = *output.engine_trace;
+  if (output.usage.has_value()) {
+    set_proto_usage(trace->mutable_usage(), *output.usage);
+  }
+}
+
+inline bool get_enable_thinking_from_request(
+    const nlohmann::json& chat_template_kwargs,
+    const std::string& reasoning_parser_format) {
+  return thinking_mode::is_enabled(chat_template_kwargs,
+                                   reasoning_parser_format);
+}
+
+inline bool should_run_tool_call_parser(
+    const std::vector<xllm::JsonTool>& tools,
+    const function_call::FunctionCallParser& parser) {
+  return !tools.empty() || parser.parses_response_envelope();
+}
+
+inline bool should_run_tool_call_parser(
+    const std::vector<xllm::JsonTool>& tools,
+    const std::string& parser_format) {
+  if (parser_format.empty()) {
+    return false;
+  }
+  if (!tools.empty()) {
+    return true;
+  }
+  return should_run_tool_call_parser(
+      tools, function_call::FunctionCallParser(tools, parser_format));
+}
+
+struct ToolCallResult {
+  std::optional<google::protobuf::RepeatedPtrField<proto::ToolCall>> tool_calls;
+  std::string text;
+  std::string finish_reason;
+};
+
+inline ToolCallResult process_tool_calls(
+    std::string text,
+    const std::vector<xllm::JsonTool>& tools,
+    const std::string& parser_format,
+    std::string finish_reason,
+    google::protobuf::Arena* arena = nullptr) {
+  ToolCallResult result;
+
+  function_call::FunctionCallParser parser(tools, parser_format);
+
+  if (!parser.has_tool_call(text) && !parser.parses_response_envelope()) {
+    result.text = std::move(text);
+    result.finish_reason = std::move(finish_reason);
+    return result;
+  }
+
+  result.text = text;
+  result.finish_reason = finish_reason;
+
+  try {
+    auto [parsed_text, call_info_list] = parser.parse_non_stream(text);
+    result.text = std::move(parsed_text);
+
+    if (call_info_list.empty()) {
+      return result;
+    }
+
+    if (finish_reason == "stop") {
+      result.finish_reason = "tool_calls";
+    }
+
+    google::protobuf::RepeatedPtrField<proto::ToolCall> tool_calls;
+
+    for (const auto& call_info : call_info_list) {
+      proto::ToolCall* tool_call =
+          arena ? google::protobuf::Arena::CreateMessage<proto::ToolCall>(arena)
+                : new proto::ToolCall();
+
+      tool_call->set_id(function_call::utils::generate_tool_call_id());
+      tool_call->set_type("function");
+
+      auto* function = tool_call->mutable_function();
+      if (call_info.name) {
+        function->set_name(*call_info.name);
+      }
+      function->set_arguments(call_info.parameters);
+
+      tool_calls.AddAllocated(tool_call);
+    }
+
+    result.tool_calls = std::move(tool_calls);
+  } catch (const std::exception& e) {
+    LOG(ERROR) << "Tool call parsing error: " << e.what();
+  }
+
+  return result;
+}
+
+// Convert google::protobuf::Struct to nlohmann::json
+inline nlohmann::json struct_to_json(
+    const google::protobuf::Struct& pb_struct) {
+  std::string json_str;
+  google::protobuf::util::JsonPrintOptions options;
+  options.preserve_proto_field_names = true;
+  auto status = google::protobuf::util::MessageToJsonString(
+      pb_struct, &json_str, options);
+  if (status.ok()) {
+    try {
+      return nlohmann::json::parse(json_str);
+    } catch (...) {
+      return nlohmann::json::object();
+    }
+  }
+  return nlohmann::json::object();
+}
+
+}  // namespace api_service
+}  // namespace xllm

@@ -1,0 +1,154 @@
+if(USE_NPU OR USE_CUDA OR USE_MUSA OR USE_MLU OR USE_DCU)
+  include_directories(
+    ${CMAKE_SOURCE_DIR}/third_party/spdlog/include
+  )
+
+  add_subdirectory(spawn_worker_server)
+endif()
+
+cc_library(
+  NAME 
+    distributed_runtime
+  HDRS
+    embedding_receive_coordinator.h
+    embedding_control_service.h
+    engine.h
+    engine_utils.h
+    master.h
+    dit_engine.h
+    dit_rpc_body_limit.h
+    encoder_engine.h
+    dit_master.h
+    llm_engine.h
+    llm_master.h
+    vlm_engine.h
+    vlm_master.h
+    speculative_engine.h
+    disagg_pd_service.h
+    disagg_pd_service_impl.h
+    dist_manager.h
+    remote_worker.h
+    worker_server.h
+    worker_service.h
+    worker_prefetch_session.h
+    comm_channel.h
+    shm_channel.h
+  SRCS
+    embedding_receive_coordinator.cpp
+    embedding_control_service.cpp
+    master.cpp
+    engine_utils.cpp
+    dit_engine.cpp
+    encoder_engine.cpp
+    dit_master.cpp
+    llm_engine.cpp
+    llm_master.cpp
+    vlm_engine.cpp
+    vlm_master.cpp
+    speculative_engine.cpp
+    disagg_pd_service.cpp
+    disagg_pd_service_impl.cpp
+    dist_manager.cpp
+    remote_worker.cpp
+    worker_server.cpp
+    worker_service.cpp
+    comm_channel.cpp
+    shm_channel.cpp
+  DEPS
+    :api_service
+    :request
+    :embedding_transfer
+    :embedding_receive_state
+    :observability
+    :runtime
+    :util
+    glog::glog
+    brpc
+    proto::xllm_proto
+    absl::flat_hash_set
+    absl::hash
+    absl::time
+    :parallel_state
+    $<$<BOOL:${USE_NPU}>:xllm_atb_layers>
+    $<$<BOOL:${USE_NPU}>:unified_dlog>
+    :collective_service
+    :hierarchy_cache_coordinator
+    :worker_prefetch_session
+)
+
+cc_library(
+  NAME
+    worker_service
+  HDRS
+    worker_service.h
+  SRCS
+    worker_service.cpp
+  DEPS
+    :request
+    :speculative
+    :embedding_transfer
+    absl::strings
+    glog::glog
+    proto::xllm_proto
+    :platform
+    :worker_prefetch_session
+    :runtime
+)
+
+cc_library(
+  NAME
+    worker_prefetch_session
+  HDRS
+    worker_prefetch_session.h
+  SRCS
+    worker_prefetch_session.cpp
+  DEPS
+    :common
+    :util
+    torch
+    brpc
+    glog::glog
+)
+
+cc_library(
+  NAME
+    collective_service
+  HDRS
+    collective_service.h
+  SRCS
+    collective_service.cpp
+  DEPS
+    absl::flat_hash_set
+    glog::glog
+    proto::xllm_proto
+)
+
+target_link_libraries(worker_service PRIVATE brpc leveldb::leveldb protobuf::libprotobuf)
+
+cc_library(
+  NAME 
+    master
+  HDRS
+    llm_master.h
+    master.h
+    vlm_master.h
+    dit_master.h
+  SRCS
+    llm_master.cpp
+    master.cpp
+    vlm_master.cpp
+    dit_master.cpp
+  DEPS
+    :common
+    :distributed_runtime
+    :scheduler
+    :request
+    :runtime
+    :model
+    :models
+    :lora
+    $<$<BOOL:${USE_NPU}>:npu_layers>
+    :chat_template
+    glog::glog
+    $<$<BOOL:${USE_MLU}>:torch_mlu>
+)

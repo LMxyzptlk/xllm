@@ -1,0 +1,128 @@
+# Copyright 2026 The xLLM Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Block size validation of the expanded decode (spec-verify) metadata.
+
+Block size counts all tokens covered by one block-table column. With KV
+splitting, using a single page's physical dim instead rejects sequences that
+cross a page boundary within the same column.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from xllm.python.attention.expanded_decode_metadata import (
+    resolve_expanded_decode_metadata,
+)
+
+# Four pages per block with kv_split_size=4.
+_BLOCK_SIZE = 512
+_PHYSICAL_DIM = 128
+_PAGE_COUNT_ERROR = "page count exceeds block-table capacity"
+
+
+def _metadata(
+    kv_seq_len: int,
+    block_table_columns: int,
+    block_size: int | None,
+) -> SimpleNamespace:
+    expanded = SimpleNamespace(
+        enabled=True,
+        kv_seq_lens=torch.tensor([kv_seq_len], dtype=torch.int32),
+        block_table=torch.zeros((1, block_table_columns), dtype=torch.int32),
+        paged_kv_indptr=None,
+        paged_kv_indices=None,
+        paged_kv_last_page_len=None,
+        paged_attention_tiling_data=None,
+        kv_seq_lens_host=None,
+        kv_seq_lens_host_values=[kv_seq_len],
+    )
+    metadata = SimpleNamespace(
+        expanded_decode_metadata=expanded,
+        slot_mapping=torch.zeros(1, dtype=torch.int32),
+    )
+    if block_size is not None:
+        metadata.block_size = block_size
+    return metadata
+
+
+def test_one_logical_block_covers_the_host_kv_length() -> None:
+    """200 tokens stay inside a single 512-token logical block."""
+    resolved = resolve_expanded_decode_metadata(_metadata(200, 1, _BLOCK_SIZE))
+    assert resolved is not None
+    assert resolved.kv_seq_lens.tolist() == [200]
+
+
+def test_physical_dim_rejects_the_same_host_kv_length() -> None:
+    """The same sequence needs two physical 128-token blocks."""
+    metadata = _metadata(200, 1, None)
+    with pytest.raises(RuntimeError, match=_PAGE_COUNT_ERROR):
+        resolve_expanded_decode_metadata(metadata, block_size=_PHYSICAL_DIM)
+
+
+def test_host_kv_length_crosses_into_the_next_logical_block() -> None:
+    """513 is the first length that needs the second block-table column."""
+    with pytest.raises(RuntimeError, match=_PAGE_COUNT_ERROR):
+        resolve_expanded_decode_metadata(_metadata(513, 1, _BLOCK_SIZE))
+
+    resolved = resolve_expanded_decode_metadata(_metadata(513, 2, _BLOCK_SIZE))
+    assert resolved is not None
+    assert resolved.block_table.shape[1] == 2
+
+
+@pytest.mark.parametrize(("query_width", "device_only"), [(1, False), (3, True), (15, False), (15, True)])
+def test_draft_proposal_preserves_full_block_visibility(query_width: int, device_only: bool) -> None:
+    metadata = SimpleNamespace(
+        expanded_decode_metadata=SimpleNamespace(enabled=False),
+        use_dflash_proposal_attention=True,
+        is_chunked_prefill=True,
+        block_table=torch.tensor([[2, 3], [8, 9]], dtype=torch.int32),
+        kv_seq_lens=torch.tensor([129, 143], dtype=torch.int32),
+        kv_seq_lens_host_values=None if device_only else [129, 143],
+        slot_mapping=torch.arange(2 * query_width, dtype=torch.int32),
+    )
+    resolved = resolve_expanded_decode_metadata(metadata, block_size=128)
+    assert resolved is not None
+    assert resolved.kv_seq_lens.tolist() == [129] * query_width + [143] * query_width
+    assert resolved.block_table.tolist() == [[2, 3]] * query_width + [[8, 9]] * query_width
+    assert resolved.paged_kv_indptr is None
+    assert resolved.paged_kv_indices is None
+    assert resolved.paged_kv_last_page_len is None
+    assert resolved.kv_seq_lens_host_values == (None if device_only else [129] * query_width + [143] * query_width)
+    metadata.kv_seq_lens.add_(1)
+    updated = resolve_expanded_decode_metadata(metadata)
+    assert updated is not None
+    assert updated.kv_seq_lens.tolist() == [130] * query_width + [144] * query_width
+    assert metadata.block_table.shape == (2, 2)
+
+
+def test_non_proposal_chunked_prefill_is_not_expanded() -> None:
+    metadata = SimpleNamespace(use_dflash_proposal_attention=False, is_chunked_prefill=True)
+    assert resolve_expanded_decode_metadata(metadata) is None
+
+
+def test_draft_proposal_rejects_incomplete_query_blocks() -> None:
+    metadata = SimpleNamespace(
+        use_dflash_proposal_attention=True,
+        is_chunked_prefill=True,
+        block_table=torch.zeros((2, 2), dtype=torch.int32),
+        kv_seq_lens=torch.tensor([129, 143], dtype=torch.int32),
+        slot_mapping=torch.arange(3, dtype=torch.int32),
+    )
+    with pytest.raises(RuntimeError, match="complete, uniform query blocks"):
+        resolve_expanded_decode_metadata(metadata)

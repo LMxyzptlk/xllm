@@ -1,0 +1,56 @@
+include(cc_library)
+
+cc_library(
+  NAME
+    xgrammar_constraint
+  HDRS
+    fnv1a.h
+    xgrammar_constraint.h
+  SRCS
+    xgrammar_constraint.cpp
+  DEPS
+    :tokenizer
+    glog::glog
+    torch
+    $<$<BOOL:${USE_XGRAMMAR}>:xgrammar>
+)
+
+cc_library(
+  NAME
+    json_object_grammar
+  HDRS
+    fnv1a.h
+    json_object_grammar.h
+  SRCS
+    json_object_grammar.cpp
+  DEPS
+    :tokenizer
+    :common
+    glog::glog
+    torch
+    $<$<BOOL:${USE_NPU}>:unified_dlog>
+)
+
+cc_library(
+  NAME 
+    sampler
+  HDRS
+    sampling_params.h
+    logits_processor.h
+    sampler.h
+    beam_searcher.h
+  SRCS
+    sampling_params.cpp
+    logits_processor.cpp
+    sampler.cpp
+    beam_searcher.cpp
+  DEPS
+    :state_dict
+    :common
+    glog::glog
+    torch
+    :kernels
+    $<$<BOOL:${USE_MLU}>:xllm_mlu_ops>
+    $<$<BOOL:${USE_NPU}>:xllm_ops>
+    $<$<BOOL:${USE_NPU}>:tilelang_kernels>
+)

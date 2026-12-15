@@ -1,0 +1,73 @@
+/* Copyright 2025-2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#pragma once
+
+#include <torch/torch.h>
+
+#include <array>
+#include <boost/algorithm/string/predicate.hpp>
+#include <cstdint>
+#include <map>
+#include <string_view>
+#include <vector>
+
+namespace xllm {
+
+inline torch::ScalarType get_pixel_output_dtype(std::string_view model_dtype) {
+  return boost::iequals(model_dtype, "bfloat16") ? torch::kBFloat16
+                                                 : torch::kFloat32;
+}
+
+using ImageShape = std::array<int64_t, 3>;
+
+struct ImageBatchBucket {
+  std::vector<size_t> indices;
+  std::vector<torch::Tensor> images;
+};
+
+inline std::map<ImageShape, ImageBatchBucket> group_images_by_shape(
+    const std::vector<torch::Tensor>& images) {
+  std::map<ImageShape, ImageBatchBucket> buckets;
+  const size_t image_size = images.size();
+  for (size_t index = 0; index < image_size; ++index) {
+    const torch::Tensor& image = images[index];
+    const auto sizes = image.sizes();
+    ImageShape shape = {sizes[0], sizes[1], sizes[2]};
+    ImageBatchBucket& bucket = buckets[shape];
+    bucket.indices.push_back(index);
+    bucket.images.push_back(image);
+  }
+  return buckets;
+}
+
+// Computes the encoder output token count from a [3] or [N, 3] grid_thw
+// tensor and spatial merge_size (each merge_size x merge_size patch group
+// produces one embedding token).
+inline int32_t grid_thw_token_num(const torch::Tensor& grid_thw,
+                                  int32_t merge_size) {
+  if (!grid_thw.defined() || grid_thw.numel() == 0) {
+    return 0;
+  }
+  const int64_t merge_area =
+      merge_size > 0 ? static_cast<int64_t>(merge_size) * merge_size : 1;
+  const torch::Tensor grid_i64 = grid_thw.to(torch::kCPU, torch::kInt64);
+  const int64_t patches = grid_i64.dim() >= 2
+                              ? grid_i64.prod(/*dim=*/-1).sum().item<int64_t>()
+                              : grid_i64.prod().item<int64_t>();
+  return static_cast<int32_t>(patches / merge_area);
+}
+
+}  // namespace xllm

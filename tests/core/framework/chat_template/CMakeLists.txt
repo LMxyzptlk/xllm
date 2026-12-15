@@ -1,0 +1,71 @@
+include(cc_test)
+
+cc_test (
+  CPU_ONLY
+  NAME
+    kimi_k3_cpp_template_test
+  SRCS
+    kimi_k3_cpp_template_test.cpp
+  DEPS
+    :kimi_k3_cpp_template
+    GTest::gtest_main
+)
+
+cc_test (
+  CPU_ONLY
+  NAME
+    chat_template_test
+  SRCS
+    chat_template_test.cpp
+  DEPS
+    :config
+    :chat_template
+    :jinja_chat_template
+    :deepseek_v32_cpp_template
+    :deepseek_v4_cpp_template
+    GTest::gtest_main
+)
+
+cc_test(
+  CPU_ONLY
+  NAME
+    jinja_chat_template_test
+  SRCS
+    jinja_chat_template_test.cpp
+  DEPS
+    :chat_template
+    GTest::gtest_main
+)
+
+cc_test (
+  CPU_ONLY
+  NAME
+    deepseek_v32_cpp_template_test
+  SRCS
+    deepseek_v32_cpp_template_test.cpp
+  DEPS
+    :deepseek_v32_cpp_template
+    GTest::gtest_main
+)
+
+cc_test (
+  CPU_ONLY
+  NAME
+    deepseek_v4_cpp_template_test
+  SRCS
+    deepseek_v4_cpp_template_test.cpp
+  DEPS
+    :deepseek_v4_cpp_template
+    GTest::gtest_main
+)
+
+cc_test (
+  CPU_ONLY
+  NAME
+    deepseek_v41_cpp_template_test
+  SRCS
+    deepseek_v41_cpp_template_test.cpp
+  DEPS
+    :deepseek_v41_cpp_template
+    GTest::gtest_main
+)

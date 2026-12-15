@@ -1,0 +1,272 @@
+/* Copyright 2025-2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include "core/framework/multimodal/mm_data.h"
+
+#include <glog/logging.h>
+
+#include <algorithm>
+#include <utility>
+
+namespace xllm {
+
+MMData::MMData(uint32_t type, MMItemVec items)
+    : type_(type), items_(std::move(items)) {}
+
+MMData::MMData(uint32_t type, MMDict items)
+    : type_(type), items_(std::move(items)) {}
+
+bool MMData::has(const MMKey& key) const {
+  if (!valid()) return false;
+
+  if (hold<MMDict>()) {
+    const auto& dict = items<MMDict>();
+    const auto& itor = dict.find(key);
+
+    return itor != dict.end();
+  } else if (hold<MMItemVec>()) {
+    const auto& vec = items<MMItemVec>();
+    for (const auto& item : vec) {
+      if (item.has(key)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return false;
+}
+
+ImagePromptStats MMData::image_prompt_stats() const {
+  ImagePromptStats stats;
+  if (!hold<MMItemVec>()) {
+    return stats;
+  }
+  for (const auto& item : items<MMItemVec>()) {
+    if (item.type() != MMType::IMAGE) {
+      continue;
+    }
+    ++stats.image_count;
+    // Include any alignment padding inside the bound prompt span.
+    stats.image_prompt_tokens += item.state().token_pos().length;
+  }
+  return stats;
+}
+
+std::ostream& operator<<(std::ostream& out, const ImagePromptStats& stats) {
+  if (stats.image_count > 0) {
+    out << ", image_count: " << stats.image_count
+        << ", image_prompt_tokens: " << stats.image_prompt_tokens;
+  }
+  return out;
+}
+
+size_t MMData::size() const {
+  if (!valid()) return 0;
+
+  if (std::holds_alternative<MMDict>(items_)) {
+    return std::get<MMDict>(items_).size();
+  } else if (std::holds_alternative<MMItemVec>(items_)) {
+    return std::get<MMItemVec>(items_).size();
+  }
+  return 0;
+}
+
+Status MMData::collect_embedding_spans(
+    size_t num_prompt_tokens,
+    std::vector<EmbeddingSpan>& output) const {
+  if (!hold<MMItemVec>() || empty()) {
+    return {StatusCode::INVALID_ARGUMENT,
+            "Invalid multimodal metadata for embedding sources"};
+  }
+  const auto& mm_items = items<MMItemVec>();
+  std::vector<EmbeddingSpan> spans;
+  spans.reserve(mm_items.size());
+  for (const auto& item : mm_items) {
+    const auto& state = item.state();
+    const auto& token_pos = state.token_pos();
+    if (!state.mm_item_index()) {
+      return {StatusCode::INVALID_ARGUMENT, "Missing mm_item_index"};
+    }
+    const int64_t end_token =
+        static_cast<int64_t>(token_pos.offset) + token_pos.length;
+    if (token_pos.offset < 0 || token_pos.length <= 0 ||
+        static_cast<uint64_t>(end_token) > num_prompt_tokens) {
+      return {StatusCode::INVALID_ARGUMENT,
+              "Embedding token span is outside the prompt"};
+    }
+    spans.emplace_back(EmbeddingSpan{
+        .mm_item_index = *state.mm_item_index(),
+        .first_token = static_cast<size_t>(token_pos.offset),
+        .end_token = static_cast<size_t>(end_token),
+    });
+  }
+  std::sort(spans.begin(),
+            spans.end(),
+            [](const EmbeddingSpan& left, const EmbeddingSpan& right) {
+              return left.first_token < right.first_token;
+            });
+  const auto overlap = std::adjacent_find(
+      spans.begin(),
+      spans.end(),
+      [](const EmbeddingSpan& left, const EmbeddingSpan& right) {
+        return right.first_token < left.end_token;
+      });
+  if (overlap != spans.end()) {
+    return {StatusCode::INVALID_ARGUMENT, "Embedding token spans overlap"};
+  }
+  output = std::move(spans);
+  return {};
+}
+
+bool MMData::add(MMType type, const MMDataItem& item) {
+  if (!hold<MMItemVec>()) items_ = MMItemVec();
+
+  auto& vec = items<MMItemVec>();
+
+  type_ |= type;
+  vec.emplace_back(item);
+
+  return true;
+}
+
+MMDataItem& MMData::add(MMType type) {
+  if (!hold<MMItemVec>()) items_ = MMItemVec();
+
+  auto& vec = items<MMItemVec>();
+
+  type_ |= type;
+  vec.emplace_back(type);
+
+  return vec.back();
+}
+
+void MMData::get(uint32_t type, MMItemVec& vec) const {
+  if (!valid()) return;
+
+  if (!hold<MMItemVec>()) return;
+
+  const auto& data = items<MMItemVec>();
+
+  for (const auto& item : data) {
+    if (item.type() & type) {
+      vec.emplace_back(item);
+    }
+  }
+}
+
+void MMData::get(const MMKey& key, std::vector<torch::Tensor>& vec) const {
+  if (!valid()) return;
+
+  if (hold<MMDict>()) {
+    const auto& dict = items<MMDict>();
+    const auto& itor = dict.find(key);
+
+    if (itor == dict.end()) return;
+
+    if (std::holds_alternative<torch::Tensor>(itor->second)) {
+      vec.push_back(std::get<torch::Tensor>(itor->second));
+    } else if (std::holds_alternative<std::vector<torch::Tensor>>(
+                   itor->second)) {
+      const auto& data = std::get<std::vector<torch::Tensor>>(itor->second);
+      vec.insert(vec.end(), data.begin(), data.end());
+    }
+  } else if (hold<MMItemVec>()) {
+    const auto& lst = items<MMItemVec>();
+    for (const auto& item : lst) {
+      item.get(key, vec);
+    }
+  }
+}
+
+bool MMData::foreach (MMDataItem::IVisitor& v) {
+  if (!valid()) return false;
+
+  if (!hold<MMItemVec>()) return false;
+
+  auto& vec = items<MMItemVec>();
+  for (auto& item : vec) {
+    if (!v.visit(item)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool MMData::foreach (MMDictItem::IVisitor& v) {
+  if (!valid()) return false;
+
+  if (!hold<MMDict>()) return false;
+
+  auto& dict = items<MMDict>();
+  for (auto& pair : dict) {
+    if (!v.visit(pair.first, pair.second)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool MMData::foreach (IItemVisitor& v) {
+  if (!valid()) return false;
+
+  if (hold<MMItemVec>()) {
+    auto& vec = items<MMItemVec>();
+    for (auto& item : vec) {
+      if (!v.visit(item)) {
+        return false;
+      }
+    }
+  } else if (hold<MMDict>()) {
+    auto& dict = items<MMDict>();
+    for (auto& pair : dict) {
+      if (!v.visit(pair.first, pair.second)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+void MMData::debug_print() const {
+  LOG(INFO) << "mm data debug print, type:" << type_;
+
+  if (hold<MMItemVec>()) {
+    const auto& vec = items<MMItemVec>();
+    for (const auto& item : vec) {
+      item.debug_print();
+    }
+  } else if (hold<MMDict>()) {
+    const auto& dict = items<MMDict>();
+    for (const auto& pair : dict) {
+      if (std::holds_alternative<torch::Tensor>(pair.second)) {
+        torch::Tensor item = std::get<torch::Tensor>(pair.second);
+        LOG(INFO) << " single tensor, key:" << pair.first
+                  << " device:" << item.device() << " dtype:" << item.dtype()
+                  << " shape:" << item.sizes();
+      } else if (std::holds_alternative<std::vector<torch::Tensor>>(
+                     pair.second)) {
+        const auto& lst = std::get<std::vector<torch::Tensor>>(pair.second);
+
+        for (const auto& item : lst) {
+          LOG(INFO) << " vector tensor, key:" << pair.first
+                    << " device:" << item.device() << " dtype:" << item.dtype()
+                    << " shape:" << item.sizes();
+        }
+      }
+    }
+  }
+}
+
+}  // namespace xllm

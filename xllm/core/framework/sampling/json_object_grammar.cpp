@@ -1,0 +1,1139 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include "core/framework/sampling/json_object_grammar.h"
+
+#include <gflags/gflags.h>
+
+DECLARE_int32(json_object_reasoning_budget);
+
+#include <glog/logging.h>
+
+#include <algorithm>
+#include <cstring>
+
+#include "core/common/metrics.h"
+#include "core/framework/constraint/state_machine.h"
+#include "core/framework/sampling/fnv1a.h"
+#include "core/framework/sampling/sampling_params.h"
+#include "core/util/slice.h"
+
+namespace xllm {
+namespace {
+
+constexpr float kDisallowedTokenMask = -1.0e9F;
+constexpr size_t kMaxFilterMaskCacheEntries = 64;
+
+void record_mask_build_metrics(JsonObjectMaskBuildPhase phase,
+                               int64_t total_rows,
+                               int64_t constrained_rows) {
+  switch (phase) {
+    case JsonObjectMaskBuildPhase::NORMAL:
+      COUNTER_INC(json_object_mask_build_calls_normal_total);
+      COUNTER_ADD(json_object_mask_build_rows_normal_total, total_rows);
+      COUNTER_ADD(json_object_mask_build_constrained_rows_normal_total,
+                  constrained_rows);
+      return;
+    case JsonObjectMaskBuildPhase::TARGET:
+      COUNTER_INC(json_object_mask_build_calls_target_total);
+      COUNTER_ADD(json_object_mask_build_rows_target_total, total_rows);
+      COUNTER_ADD(json_object_mask_build_constrained_rows_target_total,
+                  constrained_rows);
+      return;
+  }
+}
+
+uint64_t hash_uint64(uint64_t hash, uint64_t value) {
+  for (int32_t byte_index = 0; byte_index < 8; ++byte_index) {
+    const int32_t shift = byte_index * 8;
+    hash = fnv1a_byte(
+        hash,
+        static_cast<uint8_t>((value >> shift) & static_cast<uint64_t>(0xFF)));
+  }
+  return hash;
+}
+
+void append_cache_key_byte(std::string* key, uint8_t value) {
+  key->push_back(static_cast<char>(value));
+}
+
+void append_cache_key_uint64(std::string* key, uint64_t value) {
+  for (int32_t byte_index = 0; byte_index < 8; ++byte_index) {
+    const int32_t shift = byte_index * 8;
+    append_cache_key_byte(
+        key,
+        static_cast<uint8_t>((value >> shift) & static_cast<uint64_t>(0xFF)));
+  }
+}
+
+bool is_hex_digit(char character) {
+  return (character >= '0' && character <= '9') ||
+         (character >= 'a' && character <= 'f') ||
+         (character >= 'A' && character <= 'F');
+}
+
+bool is_json_whitespace(char character) {
+  return character == ' ' || character == '\n' || character == '\r' ||
+         character == '\t';
+}
+
+bool is_json_delimiter(char character) {
+  return is_json_whitespace(character) || character == ',' ||
+         character == ']' || character == '}';
+}
+
+bool is_json_escape(char character) {
+  return character == '"' || character == '\\' || character == '/' ||
+         character == 'b' || character == 'f' || character == 'n' ||
+         character == 'r' || character == 't' || character == 'u';
+}
+
+}  // namespace
+
+JsonObjectGrammarState::JsonObjectGrammarState(const JsonObjectGrammar* grammar,
+                                               bool reasoning_phase)
+    : grammar_(grammar),
+      reasoning_phase_(reasoning_phase),
+      reasoning_enabled_(reasoning_phase) {}
+
+void JsonObjectGrammarState::copy_trial_state_from(
+    const JsonObjectGrammarState& other) {
+  grammar_ = other.grammar_;
+  containers_ = other.containers_;
+  parse_mode_ = other.parse_mode_;
+  string_role_ = other.string_role_;
+  number_state_ = other.number_state_;
+  literal_target_ = other.literal_target_;
+  literal_index_ = other.literal_index_;
+  unicode_digits_ = other.unicode_digits_;
+  valid_ = other.valid_;
+  root_started_ = other.root_started_;
+  root_complete_ = other.root_complete_;
+  reasoning_phase_ = other.reasoning_phase_;
+  reasoning_enabled_ = other.reasoning_enabled_;
+  reasoning_marker_index_ = other.reasoning_marker_index_;
+  reasoning_tokens_ = other.reasoning_tokens_;
+  // Intentionally leave committed_token_ids_ empty: acceptance never reads it.
+}
+
+bool JsonObjectGrammarState::reasoning_budget_exhausted() const {
+  if (grammar_ == nullptr || !reasoning_phase_) {
+    return false;
+  }
+  const int32_t budget = grammar_->reasoning_budget_;
+  return budget > 0 && reasoning_tokens_ >= static_cast<size_t>(budget);
+}
+
+bool JsonObjectGrammarState::can_accept_token(int32_t token_id) const {
+  JsonObjectGrammarState candidate;
+  candidate.copy_trial_state_from(*this);
+  return candidate.accept_token(token_id);
+}
+
+bool JsonObjectGrammarState::accept_token(int32_t token_id) {
+  if (!valid_ || grammar_ == nullptr || token_id < 0 ||
+      static_cast<size_t>(token_id) >= grammar_->vocab_size()) {
+    return false;
+  }
+
+  if (grammar_->stop_token_ids_.find(token_id) !=
+      grammar_->stop_token_ids_.end()) {
+    if (reasoning_phase_ || !root_complete_ || parse_mode_ != ParseMode::NONE) {
+      return false;
+    }
+    committed_token_ids_.push_back(token_id);
+    return true;
+  }
+
+  if (reasoning_phase_) {
+    if (grammar_->reasoning_end_token_ids_.empty()) {
+      ++reasoning_tokens_;
+      committed_token_ids_.push_back(token_id);
+      return true;
+    }
+    const auto& marker = grammar_->reasoning_end_token_ids_;
+    if (reasoning_budget_exhausted() &&
+        token_id != marker[reasoning_marker_index_]) {
+      // Budget spent: the only way forward is finishing the end marker so the
+      // model is forced out of the reasoning phase and into the JSON body.
+      return false;
+    }
+    if (token_id == marker[reasoning_marker_index_]) {
+      ++reasoning_marker_index_;
+      if (reasoning_marker_index_ == marker.size()) {
+        reasoning_phase_ = false;
+        reasoning_marker_index_ = 0;
+        containers_.clear();
+        parse_mode_ = ParseMode::NONE;
+        root_started_ = false;
+        root_complete_ = false;
+      }
+    } else {
+      // A marker-prefix token that turns out to be body text counts toward
+      // the budget; genuine marker tokens never do, so reasoning_tokens()
+      // keeps meaning "reasoning body length" (marker emission is the forced
+      // exit once the budget is spent and must not push the counter further).
+      if (!reasoning_budget_exhausted()) {
+        ++reasoning_tokens_;
+      }
+      reasoning_marker_index_ = token_id == marker.front() ? 1 : 0;
+    }
+    committed_token_ids_.push_back(token_id);
+    return true;
+  }
+
+  if (root_complete_ && parse_mode_ == ParseMode::NONE &&
+      !grammar_->stop_token_ids_.empty()) {
+    return false;
+  }
+
+  const std::string& piece = grammar_->token_piece(token_id);
+  if (piece.empty()) {
+    return false;
+  }
+  if (!accept_piece(piece)) {
+    return false;
+  }
+  committed_token_ids_.push_back(token_id);
+  return true;
+}
+
+JsonObjectGrammarSnapshot JsonObjectGrammarState::snapshot() const {
+  JsonObjectGrammarSnapshot snapshot;
+  snapshot.enabled = initialized();
+  snapshot.reasoning_enabled = reasoning_enabled_;
+  snapshot.token_ids = committed_token_ids_;
+  snapshot.invalid = !valid_;
+  snapshot.reasoning_tokens = static_cast<int64_t>(reasoning_tokens_);
+  return snapshot;
+}
+
+uint64_t JsonObjectGrammarState::fingerprint() const {
+  // Matcher-only fingerprint: identical FSM states share the same allowed mask
+  // regardless of how many tokens were committed to reach this state.
+  uint64_t hash = kFnvOffsetBasis;
+  hash = hash_uint64(hash, initialized() ? 1U : 0U);
+  hash = hash_uint64(hash, valid_ ? 1U : 0U);
+  hash = hash_uint64(hash, root_started_ ? 1U : 0U);
+  hash = hash_uint64(hash, root_complete_ ? 1U : 0U);
+  hash = hash_uint64(hash, reasoning_phase_ ? 1U : 0U);
+  hash = hash_uint64(hash, reasoning_enabled_ ? 1U : 0U);
+  hash = hash_uint64(hash, static_cast<uint64_t>(reasoning_marker_index_));
+  hash = hash_uint64(hash, reasoning_budget_exhausted() ? 1U : 0U);
+  // The counter participates in future transitions while the reasoning phase
+  // is open (the budget gate reads it), so two states that only differ in the
+  // exact count must not share a fingerprint; after the phase closes the
+  // counter is inert, but hashing it unconditionally is simpler and stable.
+  hash = hash_uint64(hash, static_cast<uint64_t>(reasoning_tokens_));
+  hash = hash_uint64(hash, static_cast<uint64_t>(parse_mode_));
+  hash = hash_uint64(hash, static_cast<uint64_t>(string_role_));
+  hash = hash_uint64(hash, static_cast<uint64_t>(number_state_));
+  hash = hash_uint64(hash, static_cast<uint64_t>(unicode_digits_));
+  hash = hash_uint64(hash, static_cast<uint64_t>(literal_index_));
+  hash = hash_uint64(hash, static_cast<uint64_t>(literal_target_.size()));
+  for (const unsigned char character : literal_target_) {
+    hash = fnv1a_byte(hash, character);
+  }
+  hash = hash_uint64(hash, static_cast<uint64_t>(containers_.size()));
+  for (const ContainerFrame& frame : containers_) {
+    hash = hash_uint64(hash, static_cast<uint64_t>(frame.type));
+    hash = hash_uint64(hash, static_cast<uint64_t>(frame.state));
+  }
+  return hash;
+}
+
+std::string JsonObjectGrammarState::transition_cache_key() const {
+  std::string key;
+  key.reserve(40 + literal_target_.size() + containers_.size() * 2);
+  append_cache_key_byte(&key, valid_ ? 1U : 0U);
+  append_cache_key_byte(&key, root_started_ ? 1U : 0U);
+  append_cache_key_byte(&key, root_complete_ ? 1U : 0U);
+  append_cache_key_byte(&key, reasoning_phase_ ? 1U : 0U);
+  append_cache_key_byte(&key, static_cast<uint8_t>(parse_mode_));
+  if (reasoning_phase_) {
+    append_cache_key_uint64(&key,
+                            static_cast<uint64_t>(reasoning_marker_index_));
+  }
+  switch (parse_mode_) {
+    case ParseMode::STRING:
+    case ParseMode::STRING_ESCAPE:
+      append_cache_key_byte(&key, static_cast<uint8_t>(string_role_));
+      break;
+    case ParseMode::STRING_UNICODE:
+      append_cache_key_byte(&key, static_cast<uint8_t>(string_role_));
+      append_cache_key_byte(&key, unicode_digits_);
+      break;
+    case ParseMode::NUMBER:
+      append_cache_key_byte(&key, static_cast<uint8_t>(number_state_));
+      break;
+    case ParseMode::LITERAL:
+      append_cache_key_uint64(&key, static_cast<uint64_t>(literal_index_));
+      append_cache_key_uint64(&key,
+                              static_cast<uint64_t>(literal_target_.size()));
+      key.append(literal_target_);
+      break;
+    case ParseMode::NONE:
+      break;
+  }
+  append_cache_key_uint64(&key, static_cast<uint64_t>(containers_.size()));
+  for (const ContainerFrame& frame : containers_) {
+    append_cache_key_byte(&key, static_cast<uint8_t>(frame.type));
+    append_cache_key_byte(&key, static_cast<uint8_t>(frame.state));
+  }
+  return key;
+}
+
+bool JsonObjectGrammarState::can_accept_piece(std::string_view piece) const {
+  JsonObjectGrammarState candidate;
+  candidate.copy_trial_state_from(*this);
+  return candidate.accept_piece(piece);
+}
+
+bool JsonObjectGrammarState::accept_piece(std::string_view piece) {
+  if (!valid_ || grammar_ == nullptr || piece.empty()) {
+    return false;
+  }
+  for (const char character : piece) {
+    if (!consume_character(character)) {
+      invalidate();
+      return false;
+    }
+  }
+  return true;
+}
+
+bool JsonObjectGrammarState::consume_character(char character) {
+  if (reasoning_phase_) {
+    return true;
+  }
+  if (parse_mode_ == ParseMode::STRING ||
+      parse_mode_ == ParseMode::STRING_ESCAPE ||
+      parse_mode_ == ParseMode::STRING_UNICODE) {
+    return consume_string_character(character);
+  }
+  if (parse_mode_ == ParseMode::NUMBER) {
+    return consume_number_character(character);
+  }
+  if (parse_mode_ == ParseMode::LITERAL) {
+    return consume_literal_character(character);
+  }
+
+  if (root_complete_) {
+    return is_json_whitespace(character);
+  }
+
+  if (containers_.empty()) {
+    if (is_json_whitespace(character)) {
+      return !root_started_;
+    }
+    if (!root_started_ && character == '{') {
+      root_started_ = true;
+      containers_.push_back(
+          {ContainerType::OBJECT, ContainerState::OBJECT_KEY_OR_END});
+      return true;
+    }
+    return false;
+  }
+
+  ContainerFrame& frame = containers_.back();
+  switch (frame.state) {
+    case ContainerState::OBJECT_KEY_OR_END:
+      if (is_json_whitespace(character)) {
+        return true;
+      }
+      if (frame.type == ContainerType::OBJECT && character == '}') {
+        return close_container(ContainerType::OBJECT);
+      }
+      if (frame.type == ContainerType::OBJECT && character == '"') {
+        parse_mode_ = ParseMode::STRING;
+        string_role_ = StringRole::OBJECT_KEY;
+        return true;
+      }
+      return false;
+    case ContainerState::OBJECT_KEY_AFTER_COMMA:
+      if (is_json_whitespace(character)) {
+        return true;
+      }
+      if (frame.type == ContainerType::OBJECT && character == '"') {
+        parse_mode_ = ParseMode::STRING;
+        string_role_ = StringRole::OBJECT_KEY;
+        return true;
+      }
+      return false;
+    case ContainerState::OBJECT_COLON:
+      if (is_json_whitespace(character)) {
+        return true;
+      }
+      if (character != ':') {
+        return false;
+      }
+      frame.state = ContainerState::OBJECT_VALUE;
+      return true;
+    case ContainerState::OBJECT_VALUE:
+      if (is_json_whitespace(character)) {
+        return true;
+      }
+      return start_value(character);
+    case ContainerState::OBJECT_COMMA_OR_END:
+      if (is_json_whitespace(character)) {
+        return true;
+      }
+      if (character == ',') {
+        frame.state = ContainerState::OBJECT_KEY_AFTER_COMMA;
+        return true;
+      }
+      if (character == '}') {
+        return close_container(ContainerType::OBJECT);
+      }
+      return false;
+    case ContainerState::ARRAY_VALUE_OR_END:
+      if (is_json_whitespace(character)) {
+        return true;
+      }
+      if (character == ']') {
+        return close_container(ContainerType::ARRAY);
+      }
+      return start_value(character);
+    case ContainerState::ARRAY_VALUE_AFTER_COMMA:
+      if (is_json_whitespace(character)) {
+        return true;
+      }
+      return start_value(character);
+    case ContainerState::ARRAY_COMMA_OR_END:
+      if (is_json_whitespace(character)) {
+        return true;
+      }
+      if (character == ',') {
+        frame.state = ContainerState::ARRAY_VALUE_AFTER_COMMA;
+        return true;
+      }
+      if (character == ']') {
+        return close_container(ContainerType::ARRAY);
+      }
+      return false;
+  }
+  return false;
+}
+
+bool JsonObjectGrammarState::consume_string_character(char character) {
+  if (parse_mode_ == ParseMode::STRING_ESCAPE) {
+    if (!is_json_escape(character)) {
+      return false;
+    }
+    if (character == 'u') {
+      parse_mode_ = ParseMode::STRING_UNICODE;
+      unicode_digits_ = 0;
+    } else {
+      parse_mode_ = ParseMode::STRING;
+    }
+    return true;
+  }
+  if (parse_mode_ == ParseMode::STRING_UNICODE) {
+    if (!is_hex_digit(character)) {
+      return false;
+    }
+    ++unicode_digits_;
+    if (unicode_digits_ == 4) {
+      parse_mode_ = ParseMode::STRING;
+      unicode_digits_ = 0;
+    }
+    return true;
+  }
+  if (character == '"') {
+    parse_mode_ = ParseMode::NONE;
+    if (string_role_ == StringRole::OBJECT_KEY) {
+      containers_.back().state = ContainerState::OBJECT_COLON;
+    } else {
+      complete_value();
+    }
+    return true;
+  }
+  if (character == '\\') {
+    parse_mode_ = ParseMode::STRING_ESCAPE;
+    return true;
+  }
+  return static_cast<unsigned char>(character) >= 0x20;
+}
+
+bool JsonObjectGrammarState::consume_number_character(char character) {
+  const NumberState current_state = number_state_;
+  if (current_state == NumberState::AFTER_MINUS) {
+    if (character == '0') {
+      number_state_ = NumberState::ZERO;
+      return true;
+    }
+    if (character >= '1' && character <= '9') {
+      number_state_ = NumberState::INTEGER;
+      return true;
+    }
+    return false;
+  }
+  if (current_state == NumberState::ZERO) {
+    if (character == '.') {
+      number_state_ = NumberState::FRACTION_POINT;
+      return true;
+    }
+    if (character == 'e' || character == 'E') {
+      number_state_ = NumberState::EXPONENT;
+      return true;
+    }
+  } else if (current_state == NumberState::INTEGER) {
+    if (character >= '0' && character <= '9') {
+      return true;
+    }
+    if (character == '.') {
+      number_state_ = NumberState::FRACTION_POINT;
+      return true;
+    }
+    if (character == 'e' || character == 'E') {
+      number_state_ = NumberState::EXPONENT;
+      return true;
+    }
+  } else if (current_state == NumberState::FRACTION_POINT) {
+    if (character >= '0' && character <= '9') {
+      number_state_ = NumberState::FRACTION;
+      return true;
+    }
+    return false;
+  } else if (current_state == NumberState::FRACTION) {
+    if (character >= '0' && character <= '9') {
+      return true;
+    }
+    if (character == 'e' || character == 'E') {
+      number_state_ = NumberState::EXPONENT;
+      return true;
+    }
+  } else if (current_state == NumberState::EXPONENT) {
+    if (character == '+' || character == '-') {
+      number_state_ = NumberState::EXPONENT_SIGN;
+      return true;
+    }
+    if (character >= '0' && character <= '9') {
+      number_state_ = NumberState::EXPONENT_DIGITS;
+      return true;
+    }
+    return false;
+  } else if (current_state == NumberState::EXPONENT_SIGN) {
+    if (character >= '0' && character <= '9') {
+      number_state_ = NumberState::EXPONENT_DIGITS;
+      return true;
+    }
+    return false;
+  } else if (current_state == NumberState::EXPONENT_DIGITS &&
+             character >= '0' && character <= '9') {
+    return true;
+  }
+
+  if (has_complete_number() && is_value_delimiter(character)) {
+    parse_mode_ = ParseMode::NONE;
+    complete_value();
+    return consume_character(character);
+  }
+  return false;
+}
+
+bool JsonObjectGrammarState::consume_literal_character(char character) {
+  if (literal_index_ >= literal_target_.size() ||
+      character != literal_target_[literal_index_]) {
+    return false;
+  }
+  ++literal_index_;
+  if (literal_index_ == literal_target_.size()) {
+    parse_mode_ = ParseMode::NONE;
+    complete_value();
+  }
+  return true;
+}
+
+bool JsonObjectGrammarState::start_value(char character) {
+  if (character == '{') {
+    containers_.push_back(
+        {ContainerType::OBJECT, ContainerState::OBJECT_KEY_OR_END});
+    return true;
+  }
+  if (character == '[') {
+    containers_.push_back(
+        {ContainerType::ARRAY, ContainerState::ARRAY_VALUE_OR_END});
+    return true;
+  }
+  if (character == '"') {
+    parse_mode_ = ParseMode::STRING;
+    string_role_ = StringRole::VALUE;
+    return true;
+  }
+  if (character == '-') {
+    parse_mode_ = ParseMode::NUMBER;
+    number_state_ = NumberState::AFTER_MINUS;
+    return true;
+  }
+  if (character == '0') {
+    parse_mode_ = ParseMode::NUMBER;
+    number_state_ = NumberState::ZERO;
+    return true;
+  }
+  if (character >= '1' && character <= '9') {
+    parse_mode_ = ParseMode::NUMBER;
+    number_state_ = NumberState::INTEGER;
+    return true;
+  }
+  if (character == 't' || character == 'f' || character == 'n') {
+    parse_mode_ = ParseMode::LITERAL;
+    literal_target_ = character == 't'   ? "true"
+                      : character == 'f' ? "false"
+                                         : "null";
+    literal_index_ = 1;
+    return true;
+  }
+  return false;
+}
+
+void JsonObjectGrammarState::complete_value() {
+  if (containers_.empty()) {
+    root_complete_ = true;
+    return;
+  }
+  ContainerFrame& frame = containers_.back();
+  if (frame.type == ContainerType::OBJECT) {
+    frame.state = ContainerState::OBJECT_COMMA_OR_END;
+  } else {
+    frame.state = ContainerState::ARRAY_COMMA_OR_END;
+  }
+}
+
+bool JsonObjectGrammarState::close_container(ContainerType type) {
+  if (containers_.empty() || containers_.back().type != type) {
+    return false;
+  }
+  containers_.pop_back();
+  complete_value();
+  return true;
+}
+
+bool JsonObjectGrammarState::is_value_delimiter(char character) const {
+  return is_json_delimiter(character);
+}
+
+bool JsonObjectGrammarState::has_complete_number() const {
+  return number_state_ == NumberState::ZERO ||
+         number_state_ == NumberState::INTEGER ||
+         number_state_ == NumberState::FRACTION ||
+         number_state_ == NumberState::EXPONENT_DIGITS;
+}
+
+JsonObjectGrammar::JsonObjectGrammar(
+    std::vector<std::string> token_pieces,
+    std::unordered_set<int32_t> stop_token_ids,
+    std::vector<int32_t> reasoning_end_token_ids,
+    int32_t reasoning_budget)
+    : token_pieces_(std::move(token_pieces)),
+      stop_token_ids_(std::move(stop_token_ids)),
+      reasoning_end_token_ids_(std::move(reasoning_end_token_ids)),
+      reasoning_budget_(reasoning_budget > 0 ? reasoning_budget : 0),
+      filter_mask_cache_(std::make_shared<FilterMaskCache>()) {
+  reasoning_bitmask_.assign(bitmask_num_words(), 0xFFFFFFFFu);
+  for (const int32_t stop_token_id : stop_token_ids_) {
+    if (stop_token_id < 0 ||
+        static_cast<size_t>(stop_token_id) >= token_pieces_.size()) {
+      continue;
+    }
+    const size_t word_index = static_cast<size_t>(stop_token_id) / 32U;
+    const uint32_t bit = 1U << (static_cast<uint32_t>(stop_token_id) & 31U);
+    reasoning_bitmask_[word_index] &= ~bit;
+  }
+  // Clear unused high bits in the last word so float expansion stays exact.
+  const size_t remainder = token_pieces_.size() % 32U;
+  if (remainder != 0U && !reasoning_bitmask_.empty()) {
+    const uint32_t keep_mask = (1U << static_cast<uint32_t>(remainder)) - 1U;
+    reasoning_bitmask_.back() &= keep_mask;
+  }
+  reasoning_cached_mask_ =
+      std::make_shared<const CachedMask>(CachedMask{reasoning_bitmask_});
+  // One single-bit mask per marker position. If any marker id is outside the
+  // vocabulary the budget would deadlock the phase, so it fails open instead.
+  if (reasoning_budget_ > 0 && !reasoning_end_token_ids_.empty()) {
+    // Bound by the mask capacity the budget masks are written into, not by
+    // the tokenizer piece count: the two differ when the model vocab and the
+    // tokenizer vocab disagree, and only the mask bound is safe for the
+    // single-bit writes below.
+    const size_t mask_capacity = bitmask_num_words() * 32U;
+    const bool markers_in_vocab = std::all_of(
+        reasoning_end_token_ids_.begin(),
+        reasoning_end_token_ids_.end(),
+        [mask_capacity](int32_t token_id) {
+          return token_id >= 0 && static_cast<size_t>(token_id) < mask_capacity;
+        });
+    // A marker that is also a stop token would deadlock the budget phase:
+    // the exhausted mask only allows the marker, but accept_token rejects
+    // stop tokens while the reasoning phase is open. Fail open (legacy
+    // behaviour) instead of letting every candidate be rejected.
+    const bool marker_conflicts_with_stop = std::any_of(
+        reasoning_end_token_ids_.begin(),
+        reasoning_end_token_ids_.end(),
+        [this](int32_t token_id) {
+          return stop_token_ids_.find(token_id) != stop_token_ids_.end();
+        });
+    if (!markers_in_vocab) {
+      LOG(WARNING) << "JSON object reasoning budget disabled: reasoning end "
+                      "marker is outside the vocabulary";
+      reasoning_budget_ = 0;
+    } else if (marker_conflicts_with_stop) {
+      LOG(WARNING) << "JSON object reasoning budget disabled: reasoning end "
+                      "marker is also a stop token, which the accept layer "
+                      "rejects during the reasoning phase";
+      reasoning_budget_ = 0;
+    } else {
+      budget_masks_.reserve(reasoning_end_token_ids_.size());
+      for (const int32_t marker_token_id : reasoning_end_token_ids_) {
+        std::vector<uint32_t> mask(bitmask_num_words(), 0U);
+        mask[static_cast<size_t>(marker_token_id) / 32U] |=
+            1U << (static_cast<uint32_t>(marker_token_id) & 31U);
+        budget_masks_.push_back(
+            std::make_shared<const CachedMask>(CachedMask{std::move(mask)}));
+      }
+    }
+  }
+}
+
+std::shared_ptr<const JsonObjectGrammar>
+JsonObjectGrammar::create_from_tokenizer(
+    const Tokenizer& tokenizer,
+    int32_t eos_token_id,
+    const std::unordered_set<int32_t>& stop_token_ids,
+    int64_t model_vocab_size,
+    const std::vector<int32_t>& reasoning_end_token_ids,
+    std::string* error,
+    int32_t reasoning_budget) {
+  const size_t tokenizer_vocab_size = tokenizer.vocab_size();
+  if (tokenizer_vocab_size == 0) {
+    if (error != nullptr) {
+      *error =
+          "JSON object constraint requires a non-empty tokenizer vocabulary";
+    }
+    return nullptr;
+  }
+
+  if (model_vocab_size <= 0) {
+    model_vocab_size = static_cast<int64_t>(tokenizer_vocab_size);
+  }
+  if (model_vocab_size < static_cast<int64_t>(tokenizer_vocab_size)) {
+    if (error != nullptr) {
+      *error = "model vocabulary (" + std::to_string(model_vocab_size) +
+               ") is smaller than tokenizer vocabulary (" +
+               std::to_string(tokenizer_vocab_size) + ")";
+    }
+    return nullptr;
+  }
+  const size_t model_vocab_size_value = static_cast<size_t>(model_vocab_size);
+
+  std::vector<std::string> token_pieces;
+  token_pieces.reserve(model_vocab_size_value);
+  size_t non_empty_piece_count = 0;
+  for (size_t token_id = 0; token_id < tokenizer_vocab_size; ++token_id) {
+    const int32_t id = static_cast<int32_t>(token_id);
+    std::string piece = tokenizer.decode_token(id);
+    if (piece.empty()) {
+      piece = tokenizer.id_to_token(id);
+    }
+    if (!piece.empty()) {
+      ++non_empty_piece_count;
+    }
+    token_pieces.push_back(std::move(piece));
+  }
+  token_pieces.resize(model_vocab_size_value);
+  if (non_empty_piece_count == 0) {
+    if (error != nullptr) {
+      *error =
+          "JSON object constraint requires stable decoded tokenizer pieces";
+    }
+    return nullptr;
+  }
+  std::unordered_set<int32_t> terminal_token_ids = stop_token_ids;
+  if (eos_token_id >= 0) {
+    terminal_token_ids.insert(eos_token_id);
+  }
+  return std::make_shared<const JsonObjectGrammar>(std::move(token_pieces),
+                                                   terminal_token_ids,
+                                                   reasoning_end_token_ids,
+                                                   reasoning_budget);
+}
+
+std::shared_ptr<const JsonObjectGrammar>
+JsonObjectGrammar::create_from_tokenizer(
+    const Tokenizer& tokenizer,
+    int32_t eos_token_id,
+    const std::unordered_set<int32_t>& stop_token_ids,
+    int64_t model_vocab_size,
+    bool reasoning_enabled,
+    std::string* error,
+    int32_t reasoning_budget) {
+  std::vector<int32_t> reasoning_end_token_ids;
+  if (reasoning_enabled) {
+    if (!tokenizer.encode("</think>",
+                          &reasoning_end_token_ids,
+                          /*add_special_tokens=*/false) ||
+        reasoning_end_token_ids.empty()) {
+      if (error != nullptr) {
+        *error = "reasoning end marker </think> is not available";
+      }
+      return nullptr;
+    }
+  }
+  return create_from_tokenizer(
+      tokenizer,
+      eos_token_id,
+      stop_token_ids,
+      model_vocab_size,
+      reasoning_end_token_ids,
+      error,
+      reasoning_enabled
+          ? (reasoning_budget >= 0 ? reasoning_budget
+                                   : FLAGS_json_object_reasoning_budget)
+          : 0);
+}
+
+JsonObjectGrammarState JsonObjectGrammar::initial_state(
+    bool reasoning_phase) const {
+  return JsonObjectGrammarState(this, reasoning_phase);
+}
+
+JsonObjectGrammarState JsonObjectGrammar::restore_from_snapshot(
+    const JsonObjectGrammarSnapshot& snapshot) const {
+  JsonObjectGrammarState state = initial_state(snapshot.reasoning_enabled);
+  if (!snapshot.enabled) {
+    return JsonObjectGrammarState();
+  }
+  for (const int32_t token_id : snapshot.token_ids) {
+    if (!state.accept_token(token_id)) {
+      state.invalidate();
+      break;
+    }
+  }
+  // Replay may under-count the budget (marker tokens never increment), so the
+  // migrated counter is authoritative once the tokens are back.
+  if (snapshot.reasoning_enabled && snapshot.reasoning_tokens > 0) {
+    state.reasoning_tokens_ = static_cast<size_t>(snapshot.reasoning_tokens);
+  }
+  // A frozen snapshot stays frozen even when its committed history would
+  // replay back to a valid state (a positional RESPECT rejection leaves the
+  // history itself clean).
+  if (snapshot.invalid) {
+    state.invalidate();
+  }
+  return state;
+}
+
+std::shared_ptr<const JsonObjectGrammar::CachedMask>
+JsonObjectGrammar::budget_cached_mask_for(size_t marker_index) const {
+  CHECK(!budget_masks_.empty())
+      << "JSON reasoning budget mask requested without a budget";
+  const size_t clamped = std::min(marker_index, budget_masks_.size() - 1);
+  return budget_masks_[clamped];
+}
+
+std::vector<uint32_t> JsonObjectGrammar::compute_allowed_bitmask(
+    const JsonObjectGrammarState& state) const {
+  std::vector<uint32_t> bitmask(bitmask_num_words(), 0U);
+  if (!state.is_valid()) {
+    return bitmask;
+  }
+  if (state.in_reasoning()) {
+    if (state.reasoning_budget_exhausted() && !budget_masks_.empty()) {
+      return budget_cached_mask_for(state.reasoning_marker_index_)->bitmask;
+    }
+    return reasoning_bitmask_;
+  }
+  for (size_t token_id = 0; token_id < token_pieces_.size(); ++token_id) {
+    if (!state.can_accept_token(static_cast<int32_t>(token_id))) {
+      continue;
+    }
+    bitmask[token_id / 32U] |= 1U << (static_cast<uint32_t>(token_id) & 31U);
+  }
+  return bitmask;
+}
+
+torch::Tensor JsonObjectGrammar::float_mask_from_bitmask(
+    const std::vector<uint32_t>& bitmask,
+    size_t vocab_size) {
+  auto mask = torch::full(
+      {static_cast<int64_t>(vocab_size)},
+      kDisallowedTokenMask,
+      torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU));
+  auto accessor = mask.accessor<float, 1>();
+  for (size_t token_id = 0; token_id < vocab_size; ++token_id) {
+    const uint32_t word = bitmask[token_id / 32U];
+    if ((word & (1U << (static_cast<uint32_t>(token_id) & 31U))) != 0U) {
+      accessor[static_cast<int64_t>(token_id)] = 0.0F;
+    }
+  }
+  return mask;
+}
+
+std::shared_ptr<const JsonObjectGrammar::CachedMask>
+JsonObjectGrammar::cached_mask_for_state(
+    const JsonObjectGrammarState& state) const {
+  CHECK(state.grammar_ == this)
+      << "JSON grammar state belongs to a different grammar";
+  CHECK(state.is_valid()) << "JSON object grammar state is invalid";
+  if (state.in_reasoning()) {
+    if (state.reasoning_budget_exhausted() && !budget_masks_.empty()) {
+      return budget_cached_mask_for(state.reasoning_marker_index_);
+    }
+    return reasoning_cached_mask_;
+  }
+
+  const std::string cache_key = state.transition_cache_key();
+  {
+    std::lock_guard<std::mutex> lock(filter_mask_cache_->mutex);
+    const auto it = filter_mask_cache_->entries.find(cache_key);
+    if (it != filter_mask_cache_->entries.end()) {
+      filter_mask_cache_->recency.splice(filter_mask_cache_->recency.begin(),
+                                         filter_mask_cache_->recency,
+                                         it->second.recency_iterator);
+      COUNTER_INC(json_object_mask_cache_hits_total);
+      return it->second.mask;
+    }
+  }
+
+  COUNTER_INC(json_object_mask_cache_misses_total);
+  Timer scan_timer;
+  std::vector<uint32_t> bitmask = compute_allowed_bitmask(state);
+  HISTOGRAM_OBSERVE(json_object_mask_vocab_scan_latency_microseconds,
+                    static_cast<int64_t>(scan_timer.elapsed_microseconds()));
+  CHECK(std::any_of(bitmask.begin(), bitmask.end(), [](uint32_t word) {
+    return word != 0U;
+  })) << "JSON object grammar has no allowed token; refusing unrestricted mask";
+
+  auto cached =
+      std::make_shared<const CachedMask>(CachedMask{std::move(bitmask)});
+
+  std::lock_guard<std::mutex> lock(filter_mask_cache_->mutex);
+  const auto existing = filter_mask_cache_->entries.find(cache_key);
+  if (existing != filter_mask_cache_->entries.end()) {
+    filter_mask_cache_->recency.splice(filter_mask_cache_->recency.begin(),
+                                       filter_mask_cache_->recency,
+                                       existing->second.recency_iterator);
+    return existing->second.mask;
+  }
+  if (filter_mask_cache_->entries.size() >= kMaxFilterMaskCacheEntries) {
+    CHECK(!filter_mask_cache_->recency.empty());
+    filter_mask_cache_->entries.erase(filter_mask_cache_->recency.back());
+    filter_mask_cache_->recency.pop_back();
+  }
+  filter_mask_cache_->recency.emplace_front(cache_key);
+  filter_mask_cache_->entries.emplace(
+      cache_key,
+      FilterMaskCacheEntry{cached, filter_mask_cache_->recency.begin()});
+  return cached;
+}
+
+std::vector<int32_t> JsonObjectGrammar::allowed_token_ids(
+    const JsonObjectGrammarState& state) const {
+  const std::vector<uint32_t> bitmask = allowed_token_bitmask(state);
+  std::vector<int32_t> allowed;
+  allowed.reserve(token_pieces_.size());
+  for (size_t token_id = 0; token_id < token_pieces_.size(); ++token_id) {
+    const uint32_t word = bitmask[token_id / 32U];
+    if ((word & (1U << (static_cast<uint32_t>(token_id) & 31U))) != 0U) {
+      allowed.push_back(static_cast<int32_t>(token_id));
+    }
+  }
+  return allowed;
+}
+
+std::vector<uint32_t> JsonObjectGrammar::allowed_token_bitmask(
+    const JsonObjectGrammarState& state) const {
+  if (!state.is_valid()) {
+    return std::vector<uint32_t>(bitmask_num_words(), 0U);
+  }
+  return cached_mask_for_state(state)->bitmask;
+}
+
+std::shared_ptr<const std::vector<uint32_t>>
+JsonObjectGrammar::shared_cached_bitmask(
+    const JsonObjectGrammarState& state) const {
+  const auto cached = cached_mask_for_state(state);
+  return std::shared_ptr<const std::vector<uint32_t>>(cached, &cached->bitmask);
+}
+
+torch::Tensor JsonObjectGrammar::build_filter_mask(
+    const JsonObjectGrammarState& state,
+    const torch::Device& device,
+    torch::ScalarType dtype) const {
+  torch::Tensor mask = float_mask_from_bitmask(allowed_token_bitmask(state),
+                                               token_pieces_.size());
+  if (dtype != torch::kFloat32) {
+    mask = mask.to(dtype);
+  }
+  if (!device.is_cpu()) {
+    mask = mask.to(device);
+  }
+  return mask;
+}
+
+torch::Tensor JsonObjectGrammar::build_filter_bitmask(
+    const JsonObjectGrammarState& state,
+    const torch::Device& device) const {
+  std::vector<uint32_t> zero_bitmask;
+  std::shared_ptr<const CachedMask> cached_mask;
+  const std::vector<uint32_t>* bitmask = nullptr;
+  if (state.is_valid()) {
+    cached_mask = cached_mask_for_state(state);
+    bitmask = &cached_mask->bitmask;
+  } else {
+    zero_bitmask.assign(bitmask_num_words(), 0U);
+    bitmask = &zero_bitmask;
+  }
+  // torch::tensor needs a contiguous owned buffer; copy for API stability.
+  std::vector<int32_t> words(bitmask->begin(), bitmask->end());
+  auto tensor = torch::tensor(
+      words, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU));
+  if (!device.is_cpu()) {
+    Timer transfer_timer;
+    tensor = tensor.to(device);
+    HISTOGRAM_OBSERVE(
+        json_object_mask_device_copy_latency_microseconds,
+        static_cast<int64_t>(transfer_timer.elapsed_microseconds()));
+  }
+  return tensor;
+}
+
+torch::Tensor build_filter_bitmask(const std::vector<ConstraintState>& states,
+                                   const torch::Device& device,
+                                   JsonObjectMaskBuildPhase phase,
+                                   std::vector<size_t>* width_denied_rows) {
+  if (states.empty()) {
+    return torch::Tensor();
+  }
+
+  // Backend-neutral row assembly: each row asks its own state machine for the
+  // allowed mask. The width comes from the first initialized row's machine
+  // (matcher metadata, validity-independent), so no probe fill is needed and
+  // an all-invalid batch still produces the all-deny mask instead of an empty
+  // (unconstrained) one.
+  size_t num_words = 0;
+  for (const auto& state : states) {
+    if (state.initialized()) {
+      num_words = state.machine()->bitmask_num_words();
+      break;
+    }
+  }
+  if (num_words == 0) {
+    return torch::Tensor();
+  }
+
+  Timer batch_timer;
+  int64_t constrained_rows = 0;
+  torch::Tensor mask = torch::empty(
+      {static_cast<int64_t>(states.size()), static_cast<int64_t>(num_words)},
+      torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU));
+  int32_t* mask_data = mask.data_ptr<int32_t>();
+  const size_t row_bytes = num_words * sizeof(int32_t);
+  for (size_t row = 0; row < states.size(); ++row) {
+    int32_t* row_data = mask_data + row * num_words;
+    if (!states[row].initialized()) {
+      // Unconstrained row: all tokens allowed (matches float-mask zeros).
+      std::fill_n(row_data, num_words, static_cast<int32_t>(-1));
+      continue;
+    }
+    ++constrained_rows;
+    if (!states[row].is_valid()) {
+      // Frozen row: deny everything. Its mask content does not depend on the
+      // vocabulary width, so a batch mixing an invalid row from a
+      // different-width grammar must not turn a halted request into an
+      // engine-level abort.
+      std::fill_n(row_data, num_words, 0);
+      continue;
+    }
+    // A batch is assembled at one width. A row built against a different
+    // vocabulary cannot be expressed in it, so deny it instead of copying
+    // across widths or aborting the engine: the sequence then halts through
+    // the all-deny mask and the batch keeps serving its other rows.
+    if (states[row].machine()->bitmask_num_words() != num_words) {
+      LOG(ERROR) << "JSON object mask width mismatch: row=" << row
+                 << ", row_words=" << states[row].machine()->bitmask_num_words()
+                 << ", batch_words=" << num_words
+                 << "; denying the row instead of assembling a mixed width";
+      if (width_denied_rows != nullptr) {
+        width_denied_rows->push_back(row);
+      }
+      std::fill_n(row_data, num_words, 0);
+      continue;
+    }
+    // Cached backends (builtin) hand out a zero-copy view; computing backends
+    // (xgrammar) fill the destination row in place, avoiding a per-row
+    // allocation plus a full-row copy on this per-step hot path.
+    const std::shared_ptr<const std::vector<uint32_t>> shared =
+        states[row].machine()->shared_allowed_bitmask(states[row]);
+    if (shared != nullptr) {
+      std::memcpy(row_data, shared->data(), row_bytes);
+      continue;
+    }
+    if (states[row].machine()->fill_allowed_bitmask(
+            states[row], row_data, num_words)) {
+      continue;
+    }
+    const std::vector<uint32_t> bitmask = states[row].allowed_bitmask();
+    if (bitmask.size() != num_words) {
+      // Same treatment as the metadata width mismatch above: deny the row
+      // and report it, instead of aborting the engine when a backend's
+      // fallback vector disagrees with its declared bitmask_num_words().
+      LOG(ERROR) << "JSON object mask width mismatch (fallback): row=" << row
+                 << ", row_words=" << bitmask.size()
+                 << ", batch_words=" << num_words
+                 << "; denying the row instead of assembling a mixed width";
+      if (width_denied_rows != nullptr) {
+        width_denied_rows->push_back(row);
+      }
+      std::fill_n(row_data, num_words, 0);
+      continue;
+    }
+    std::memcpy(row_data, bitmask.data(), row_bytes);
+  }
+  HISTOGRAM_OBSERVE(json_object_mask_batch_build_latency_microseconds,
+                    static_cast<int64_t>(batch_timer.elapsed_microseconds()));
+  record_mask_build_metrics(
+      phase, static_cast<int64_t>(states.size()), constrained_rows);
+  if (!device.is_cpu()) {
+    Timer transfer_timer;
+    mask = mask.to(device);
+    HISTOGRAM_OBSERVE(
+        json_object_mask_device_copy_latency_microseconds,
+        static_cast<int64_t>(transfer_timer.elapsed_microseconds()));
+  }
+  return mask;
+}
+
+const std::string& JsonObjectGrammar::token_piece(int32_t token_id) const {
+  CHECK_GE(token_id, 0);
+  CHECK_LT(static_cast<size_t>(token_id), token_pieces_.size());
+  return token_pieces_[token_id];
+}
+
+void install_filter_bitmask(SamplingParameters& sampling_params,
+                            const std::vector<ConstraintState>& states,
+                            const torch::Device& device,
+                            JsonObjectMaskBuildPhase phase,
+                            std::vector<size_t>* width_denied_rows) {
+  sampling_params.filter_bitmask =
+      build_filter_bitmask(states, device, phase, width_denied_rows);
+  // Only clear the dense mask when a bitmask was actually installed: an
+  // all-unconstrained batch keeps whatever dense mask another constraint
+  // backend left behind.
+  if (sampling_params.filter_bitmask.defined()) {
+    sampling_params.filter_mask = torch::Tensor();
+  }
+}
+
+}  // namespace xllm

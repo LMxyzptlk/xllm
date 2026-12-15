@@ -1,0 +1,335 @@
+# Copyright 2026 The xLLM Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""NPU kernel semantic API.
+
+Ordinary package import is build-safe and does not inspect native operators.
+The embedded runtime calls :func:`_initialize_runtime` through
+``xllm.python.initialize_runtime`` after ``torch.ops.xllm_ops`` is registered.
+Leaf DSL packages under ``tilelang`` and ``triton`` therefore remain directly
+importable by build tooling without initializing this semantic API.
+"""
+
+from __future__ import annotations
+
+import importlib
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .dsa import sparse_flash_mla_swa, sparse_flash_mla_swa_metadata, supports_sparse_flash_mla_swa
+
+_EXPORTS = {
+    "activation": ("silu_and_mul",),
+    "attention": (
+        "batch_matmul_transpose",
+        "fusion_attention_bsnd",
+        "laser_attention_tnd",
+        "reshape_paged_cache",
+        "update_decode_graph_metadata",
+        "vision_fusion_attention",
+        "packed_infer_attention",
+    ),
+    "causal_conv1d": (
+        "causal_conv1d_decode",
+        "causal_conv1d_qkv_prefill",
+        "causal_conv1d_update_v2",
+    ),
+    "gated_delta_net": (
+        "chunk_gated_delta_rule",
+        "fused_gdn_gating",
+        "fused_sigmoid_gating_delta_rule_decode",
+        "mega_gdn_decode",
+        "mega_gdn_mtp_decode",
+        "mega_gdn_prefill",
+    ),
+    "linear": ("prepare_quant_weight", "prepare_row_parallel_weight", "prepare_weights_nz"),
+    "mla": (
+        "deepseek_mla_preprocess_decode",
+        "deepseek_mla_preprocess_decode_v2",
+        "has_mla_preprocess_v2",
+        "mla_prolog_cache_check",
+        "mla_prolog_v3",
+        "prepare_mla_preprocess_v2_q_b",
+        "prepare_mla_preprocess_v2_qkv",
+    ),
+    "moe": (
+        "ep_moe_bf16",
+        "ep_moe_bf16_alltoall",
+        "batch_expert_matmul_nz",
+        "grouped_expert_matmul",
+        "pack_expert_weight_nz",
+        "permute_expert_slots",
+        "weight_expert_slots",
+        "ep_moe_w8a8",
+        "ep_moe_w8a8_alltoall",
+        "cutlass_fused_moe",
+        "format_cast_nz",
+        "fused_moe",
+        "grouped_moe",
+        "grouped_moe_bf16",
+        "moe_expert_compute",
+        "moe_fused_topk",
+        "dequant_swiglu_quant",
+        "grouped_moe_with_selected_experts",
+        "moe_gating_top_k_hash",
+        "moe_gate_routing",
+        "mega_moe",
+        "has_dispatch_ffn_combine",
+        "dispatch_ffn_combine",
+        "encode_mega_moe_scale",
+        "moe_gmm1",
+        "moe_gmm2_combine",
+        "moe_token_dispatch",
+        "moe_with_selected_experts_mxfp4",
+        "prepare_grouped_moe_weights",
+        "supports_cutlass_moe",
+    ),
+    "mxfp": (
+        "clipped_swiglu",
+        "dynamic_mx_quant",
+        "expand_dense_block_scale",
+        "has_mx_dtypes",
+        "prepare_scale_mxfp4",
+        "prepare_weight_mxfp4",
+        "quant_matmul_mx",
+        "rms_norm_dynamic_mx_quant",
+    ),
+    "normalization": (
+        "ada_rms_norm",
+        "fused_add_rms_norm",
+        "fused_add_gemma_rms_norm",
+        "fused_add_rms_norm_dynamic_quant",
+        "fused_eh_norm",
+        "gemma_rms_norm",
+        "l2_norm",
+        "rms_norm",
+        "rms_norm_cast_va",
+        "rms_norm_channels",
+        "rms_norm_dynamic_quant",
+        "rms_norm_fp32",
+        "rms_norm_gated",
+        "rms_norm_sigmoid_gated",
+        "supports_ada_rms_norm",
+        "supports_rms_norm_channels",
+    ),
+    "quantization": ("dynamic_quant", "quant_matmul", "quantize_per_tensor"),
+    "rotary_embedding": (
+        "apply_qk_rotary",
+        "build_split_qkv_rmsnorm_mrope_gather_pattern",
+        "expand_half_rope_table",
+        "fused_qk_norm_rope",
+        "has_fused_qk_rotary",
+        "has_split_qkv_rmsnorm_mrope_specialization",
+        "interleaved_rotary_embedding",
+        "npu_inplace_partial_rotary_mul",
+        "rope_siso",
+        "qkv_projection_rmsnorm_rope_gate",
+        "supports_qkv_projection_rmsnorm_rope_gate",
+        "split_qkv_norm_rope",
+        "supports_split_qkv_norm_rope",
+        "split_qkv_rmsnorm_mrope",
+        "mrope",
+        "vision_rotary_mul",
+    ),
+    "sparse_attention": (
+        "dynamic_block_quant",
+        "kv_quant_sparse_flash_attention",
+        "lightning_indexer",
+        "lightning_indexer_out",
+        "pool_key_indexer",
+        "quant_lightning_indexer",
+        "quant_lightning_indexer_metadata",
+        "quant_lightning_indexer_v2_metadata_va",
+        "quant_lightning_indexer_v2_va",
+        "scatter_nd_update",
+        "sparse_flash_attention",
+        "sparse_flash_attention_out",
+        "sparse_flash_attention_lse",
+        "dsa_kv_offloading_update_nope_out",
+        "dsa_kv_offloading_update_rope_with_plan_out",
+        "dsa_kv_offloading_serve_rope_planned_out",
+        "has_stable_resident_slots",
+        "has_stable_rope_resident_slots",
+    ),
+    "dsa": (
+        "supports_sparse_flash_mla_swa",
+        "sparse_flash_mla_swa",
+        "sparse_flash_mla_swa_metadata",
+        "compressor",
+        "hc_post",
+        "hc_pre",
+        "hc_pre_fused",
+        "sparse_attn_sharedkv",
+        "sparse_attn_sharedkv_metadata",
+    ),
+}
+
+__all__ = [
+    "ep_moe_bf16",
+    "ep_moe_bf16_alltoall",
+    "grouped_expert_matmul",
+    "batch_expert_matmul_nz",
+    "pack_expert_weight_nz",
+    "permute_expert_slots",
+    "weight_expert_slots",
+    "ep_moe_w8a8",
+    "ep_moe_w8a8_alltoall",
+    "rms_norm",
+    "gemma_rms_norm",
+    "rms_norm_fp32",
+    "ada_rms_norm",
+    "supports_ada_rms_norm",
+    "fused_add_rms_norm",
+    "fused_add_gemma_rms_norm",
+    "fused_add_rms_norm_dynamic_quant",
+    "rms_norm_dynamic_quant",
+    "l2_norm",
+    "rms_norm_gated",
+    "rms_norm_cast_va",
+    "rms_norm_sigmoid_gated",
+    "fused_eh_norm",
+    "silu_and_mul",
+    "rms_norm_channels",
+    "supports_rms_norm_channels",
+    "dequant_swiglu_quant",
+    "reshape_paged_cache",
+    "update_decode_graph_metadata",
+    "vision_fusion_attention",
+    "fusion_attention_bsnd",
+    "laser_attention_tnd",
+    "packed_infer_attention",
+    "batch_matmul_transpose",
+    "fused_qk_norm_rope",
+    "build_split_qkv_rmsnorm_mrope_gather_pattern",
+    "has_split_qkv_rmsnorm_mrope_specialization",
+    "apply_qk_rotary",
+    "expand_half_rope_table",
+    "has_fused_qk_rotary",
+    "interleaved_rotary_embedding",
+    "npu_inplace_partial_rotary_mul",
+    "rope_siso",
+    "qkv_projection_rmsnorm_rope_gate",
+    "supports_qkv_projection_rmsnorm_rope_gate",
+    "split_qkv_norm_rope",
+    "supports_split_qkv_norm_rope",
+    "split_qkv_rmsnorm_mrope",
+    "mrope",
+    "vision_rotary_mul",
+    "moe_fused_topk",
+    "cutlass_fused_moe",
+    "format_cast_nz",
+    "fused_moe",
+    "grouped_moe",
+    "grouped_moe_bf16",
+    "moe_gate_routing",
+    "mega_moe",
+    "has_dispatch_ffn_combine",
+    "dispatch_ffn_combine",
+    "encode_mega_moe_scale",
+    "moe_expert_compute",
+    "moe_token_dispatch",
+    "moe_gmm1",
+    "moe_gmm2_combine",
+    "grouped_moe_with_selected_experts",
+    "moe_with_selected_experts_mxfp4",
+    "prepare_grouped_moe_weights",
+    "supports_cutlass_moe",
+    "prepare_row_parallel_weight",
+    "prepare_quant_weight",
+    "prepare_weights_nz",
+    "deepseek_mla_preprocess_decode",
+    "deepseek_mla_preprocess_decode_v2",
+    "has_mla_preprocess_v2",
+    "mla_prolog_cache_check",
+    "mla_prolog_v3",
+    "prepare_mla_preprocess_v2_q_b",
+    "prepare_mla_preprocess_v2_qkv",
+    "quant_matmul",
+    "quantize_per_tensor",
+    "dynamic_quant",
+    "dynamic_block_quant",
+    "kv_quant_sparse_flash_attention",
+    "lightning_indexer",
+    "lightning_indexer_out",
+    "pool_key_indexer",
+    "quant_lightning_indexer",
+    "quant_lightning_indexer_metadata",
+    "quant_lightning_indexer_v2_metadata_va",
+    "quant_lightning_indexer_v2_va",
+    "scatter_nd_update",
+    "sparse_flash_attention",
+    "sparse_flash_attention_out",
+    "sparse_flash_attention_lse",
+    "causal_conv1d_decode",
+    "compressor",
+    "dequant_swiglu_quant",
+    "hc_pre",
+    "hc_pre_fused",
+    "hc_post",
+    "moe_gating_top_k_hash",
+    "sparse_flash_mla_swa_metadata",
+    "sparse_flash_mla_swa",
+    "supports_sparse_flash_mla_swa",
+    "sparse_attn_sharedkv",
+    "sparse_attn_sharedkv_metadata",
+    "causal_conv1d_qkv_prefill",
+    "causal_conv1d_update_v2",
+    "fused_gdn_gating",
+    "fused_sigmoid_gating_delta_rule_decode",
+    "chunk_gated_delta_rule",
+    "mega_gdn_decode",
+    "mega_gdn_mtp_decode",
+    "mega_gdn_prefill",
+    "clipped_swiglu",
+    "dynamic_mx_quant",
+    "expand_dense_block_scale",
+    "has_mx_dtypes",
+    "prepare_scale_mxfp4",
+    "prepare_weight_mxfp4",
+    "quant_matmul_mx",
+    "rms_norm_dynamic_mx_quant",
+    "dsa_kv_offloading_update_nope_out",
+    "dsa_kv_offloading_update_rope_with_plan_out",
+    "dsa_kv_offloading_serve_rope_planned_out",
+    "has_stable_resident_slots",
+    "has_stable_rope_resident_slots",
+]
+_runtime_initialized = False
+
+
+def _initialize_runtime() -> None:
+    """Load native-op bindings and publish the NPU semantic API once."""
+
+    global _runtime_initialized
+    if _runtime_initialized:
+        return
+
+    importlib.import_module(f"{__name__}._custom_op")
+    exported: dict[str, Any] = {}
+    for module_name, names in _EXPORTS.items():
+        module = importlib.import_module(f"{__name__}.{module_name}")
+        exported.update((name, getattr(module, name)) for name in names)
+
+    globals().update(exported)
+    _runtime_initialized = True
+
+
+def __getattr__(name: str) -> Any:
+    if name in __all__:
+        raise RuntimeError(
+            "xllm.python.kernels_npu runtime is not initialized; call "
+            "xllm.python.initialize_runtime() after registering native "
+            "torch operators"
+        )
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

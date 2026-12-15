@@ -1,0 +1,613 @@
+/* Copyright 2025-2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include "core/framework/multimodal/mm_visitor.h"
+
+#include <absl/strings/match.h>
+#include <glog/logging.h>
+
+#include <algorithm>
+#include <limits>
+#include <optional>
+#include <utility>
+
+#include "core/common/metrics.h"
+#include "core/framework/encoder_cache/encoder_cache.h"
+#include "processors/processor_cache.h"
+
+namespace xllm {
+
+namespace {
+MMDict build_embedding_data(MMType type, const EmbeddingOutput& embedding) {
+  MMDict data;
+  data[get_embedding_key(type)] = embedding.embedding;
+  for (const auto& [key, value] : embedding.metadata) {
+    data[key] = value;
+  }
+  return data;
+}
+
+std::pair<int32_t, int32_t> compute_emb_range(int32_t start_pos,
+                                              int32_t end_pos,
+                                              const torch::Tensor& mask) {
+  if (!mask.defined() || mask.numel() == 0) {
+    return {start_pos, end_pos};
+  }
+  torch::Tensor mask_cpu = mask.device().is_cpu() ? mask : mask.to(torch::kCPU);
+  if (mask_cpu.scalar_type() == torch::kBool) {
+    if (!mask_cpu.is_contiguous()) {
+      mask_cpu = mask_cpu.contiguous();
+    }
+    const bool* data = mask_cpu.data_ptr<bool>();
+    const int64_t numel = mask_cpu.numel();
+    const int64_t clamped_start =
+        std::clamp(static_cast<int64_t>(start_pos), int64_t{0}, numel);
+    const int64_t clamped_end =
+        std::clamp(static_cast<int64_t>(end_pos), clamped_start, numel);
+    int32_t upto_start_pos = 0;
+    for (int64_t i = 0; i < clamped_start; ++i) {
+      upto_start_pos += static_cast<int32_t>(data[i]);
+    }
+    int32_t upto_end_pos = upto_start_pos;
+    for (int64_t i = clamped_start; i < clamped_end; ++i) {
+      upto_end_pos += static_cast<int32_t>(data[i]);
+    }
+    return {upto_start_pos, upto_end_pos};
+  }
+  int32_t upto_start_pos =
+      start_pos == 0 ? 0
+                     : mask_cpu.slice(/*dim=*/0, /*start=*/0, /*end=*/start_pos)
+                           .sum()
+                           .item<int32_t>();
+  int32_t upto_end_pos =
+      upto_start_pos +
+      mask_cpu.slice(/*dim=*/0, /*start=*/start_pos, /*end=*/end_pos)
+          .sum()
+          .item<int32_t>();
+  return {upto_start_pos, upto_end_pos};
+}
+
+}  // namespace
+
+bool MMInputGatherVisitor::visit(const MMInputItem& item) {
+  if (item.has_type(MMType::IMAGE)) {
+    data_type_ |= MMType::IMAGE;
+    if (item.is_embedding()) {
+      item_types_.push_back(MMType::IMAGE | MMType::EMBEDDING);
+      MMDataItem data_item(MMType::IMAGE);
+      data_item.set_data(build_embedding_data(MMType::IMAGE, item.embedding));
+      image_embedding_items_.push_back(std::move(data_item));
+    } else {
+      item_types_.push_back(MMType::IMAGE);
+      images_.push_back(item.decode_image);
+    }
+  }
+  if (item.has_type(MMType::VIDEO)) {
+    data_type_ |= MMType::VIDEO;
+    uint32_t item_type = MMType::VIDEO;
+    if (item.has_type(MMType::AUDIO)) {
+      item_type |= MMType::AUDIO;
+    }
+    item_types_.push_back(item_type);
+    videos_.push_back(item.decode_video);
+    video_metadata_.push_back(item.video_meta);
+  }
+  if (item.has_type(MMType::AUDIO)) {
+    data_type_ |= MMType::AUDIO;
+    if (!item.has_type(MMType::VIDEO)) {
+      item_types_.push_back(MMType::AUDIO);
+    }
+    audios_.push_back(item.decode_audio);
+    audio_metadata_.push_back(item.audio_meta);
+  }
+  return true;
+}
+
+MMItemVec MMInputGatherVisitor::finish(std::vector<MMDataItem>& image_items,
+                                       std::vector<MMDataItem>& video_items,
+                                       std::vector<MMDataItem>& audio_items) {
+  size_t image_embedding_idx = 0;
+  size_t image_idx = 0;
+  size_t video_idx = 0;
+  size_t audio_idx = 0;
+  MMItemVec output_items;
+
+  auto take_next = [&output_items](std::vector<MMDataItem>& items,
+                                   size_t& index) {
+    CHECK(index < items.size())
+        << "Multimodal item count does not match input.";
+    output_items.push_back(std::move(items[index]));
+    ++index;
+  };
+
+  output_items.reserve(item_types_.size());
+  for (uint32_t item_type : item_types_) {
+    if ((item_type & MMType::IMAGE) && (item_type & MMType::EMBEDDING)) {
+      take_next(image_embedding_items_, image_embedding_idx);
+    } else if (item_type & MMType::IMAGE) {
+      take_next(image_items, image_idx);
+    } else if (item_type & MMType::VIDEO) {
+      CHECK(video_idx < video_items.size())
+          << "Multimodal item count does not match input.";
+      MMDataItem video_item = std::move(video_items[video_idx++]);
+      if (item_type & MMType::AUDIO) {
+        CHECK(audio_idx < audio_items.size())
+            << "Multimodal item count does not match input.";
+        for (auto& [key, value] : audio_items[audio_idx++].mutable_data()) {
+          video_item.mutable_data()[key] = std::move(value);
+        }
+      }
+      output_items.push_back(std::move(video_item));
+    } else if (item_type & MMType::AUDIO) {
+      take_next(audio_items, audio_idx);
+    } else {
+      LOG(FATAL) << "Invalid multimodal item type: " << item_type;
+    }
+  }
+
+  CHECK(image_embedding_idx == image_embedding_items_.size() &&
+        image_idx == image_items.size() && video_idx == video_items.size() &&
+        audio_idx == audio_items.size())
+      << "Multimodal item count does not match input.";
+  return output_items;
+}
+
+bool CollectItemTensorVisitor::visit(MMDataItem& item) {
+  for (const auto& pair : item.data()) {
+    const auto& key = pair.first;
+
+    if (!black_keys_.empty() && black_keys_.count(key)) {
+      continue;
+    }
+
+    if (!white_keys_.empty() && !white_keys_.count(key)) {
+      continue;
+    }
+
+    auto& tar = datas_[pair.first];
+    if (std::holds_alternative<torch::Tensor>(pair.second)) {
+      tar.emplace_back(std::get<torch::Tensor>(pair.second));
+    } else if (std::holds_alternative<std::vector<torch::Tensor>>(
+                   pair.second)) {
+      const auto& lst = std::get<std::vector<torch::Tensor>>(pair.second);
+      tar.insert(tar.end(), lst.begin(), lst.end());
+    }
+  }
+  return true;
+}
+
+bool CollectItemTensorVisitor::visit(const MMKey& key, MMValue& value) {
+  if (!black_keys_.empty() && black_keys_.count(key)) {
+    return true;
+  }
+
+  if (!white_keys_.empty() && !white_keys_.count(key)) {
+    return true;
+  }
+
+  auto& tar = datas_[key];
+  if (std::holds_alternative<torch::Tensor>(value)) {
+    tar.push_back(std::get<torch::Tensor>(value));
+  } else if (std::holds_alternative<std::vector<torch::Tensor>>(value)) {
+    const auto& lst = std::get<std::vector<torch::Tensor>>(value);
+    tar.insert(tar.end(), lst.begin(), lst.end());
+  }
+
+  return true;
+}
+
+bool CollectMMDataTensorVisitor::visit(MMData& data) {
+  type_ |= data.type();
+  data.foreach (item_visitor_);
+  return true;
+}
+
+bool MMTokenNumVisitor::visit(MMDataItem& item) {
+  if (item.type() == type_ && !item.is_embedded()) {
+    token_nums_.push_back(item.state().mm_token_num());
+  }
+  return true;
+}
+
+bool EncoderInputGatherVisitor::visit(MMDataItem& item) {
+  if (item.is_embedded()) return true;
+
+  for (const auto& [key, value] : item.data()) {
+    if (absl::StartsWith(key, filter_prefix_)) continue;
+    auto& tar = datas_[key];
+    if (std::holds_alternative<torch::Tensor>(value)) {
+      tar.push_back(std::get<torch::Tensor>(value));
+    } else if (std::holds_alternative<std::vector<torch::Tensor>>(value)) {
+      const auto& vec = std::get<std::vector<torch::Tensor>>(value);
+      tar.insert(tar.end(), vec.begin(), vec.end());
+    }
+  }
+  return true;
+}
+
+bool EncoderInputGatherVisitor::finish(MMBatchData& mm_data) {
+  MMDict dict;
+  for (const auto& pair : datas_) {
+    torch::Tensor tar;
+    if (safe_concat(pair.second, tar)) {
+      dict[pair.first] = tar;
+    } else {
+      dict[pair.first] = std::move(pair.second);
+    }
+  }
+  mm_data.replace(std::move(dict));
+  return true;
+}
+
+bool EncoderOutputScatterVisitor::visit(MMDataItem& item) {
+  if (item.is_embedded()) return true;
+
+  int32_t* idx = nullptr;
+  if (item.type() == MMType::IMAGE) {
+    idx = &image_idx;
+  } else if (item.type() == MMType::VIDEO) {
+    idx = &video_idx;
+  } else if (item.type() == MMType::AUDIO) {
+    idx = &audio_idx;
+  } else {
+    LOG(FATAL) << " mm data item type invalid, type is " << item.type();
+    return true;
+  }
+
+  const std::string embedding_key = get_embedding_key(item.type());
+  const auto& vec =
+      std::get<std::vector<torch::Tensor>>(data_.at(embedding_key));
+  auto embedding = vec[*idx];
+  const bool has_ctc = item.type() == MMType::AUDIO &&
+                       data_.contains("audio|ctc_ids") &&
+                       data_.contains("audio|ctc_conf");
+  // Neither supplied embeddings nor outputs with CTC can prime this cache.
+  if (cache_ != nullptr && !has_ctc) {
+    if (auto cached = cache_->insert_read_only(
+            item.state().schedule_data().key, embedding, item.type())) {
+      embedding = std::move(*cached);
+    }
+  }
+  item.add(embedding_key, std::move(embedding));
+
+  if (has_ctc) {
+    item.add(
+        "audio|ctc_ids",
+        std::get<std::vector<torch::Tensor>>(data_.at("audio|ctc_ids"))[*idx]);
+    item.add(
+        "audio|ctc_conf",
+        std::get<std::vector<torch::Tensor>>(data_.at("audio|ctc_conf"))[*idx]);
+  }
+  ++(*idx);
+  return true;
+}
+
+bool EncoderOutputScatterVisitor::finish() const {
+  for (const auto& [key, value] : data_) {
+    std::string name = key.substr(0, key.find("|"));
+    uint32_t idx = 0;
+    if (name == "image") {
+      idx = image_idx;
+    } else if (name == "video") {
+      idx = video_idx;
+    } else if (name == "audio") {
+      idx = audio_idx;
+    } else {
+      LOG(FATAL) << "invalid modality key: " << key;
+    }
+    if (idx != std::get<std::vector<torch::Tensor>>(value).size()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+EncoderEmbeddingGatherVisitor::EncoderEmbeddingGatherVisitor(
+    std::vector<int32_t> num_computed_tokens,
+    const std::vector<int32_t>& num_scheduled_tokens)
+    : num_computed_tokens_(std::move(num_computed_tokens)) {
+  CHECK_EQ(num_computed_tokens_.size(), num_scheduled_tokens.size())
+      << "computed and scheduled token counts do not match";
+  per_seq_scheduled_offsets_.reserve(num_scheduled_tokens.size() + 1);
+  per_seq_scheduled_offsets_.emplace_back(0);
+  for (size_t seq_index = 0; seq_index < num_scheduled_tokens.size();
+       ++seq_index) {
+    CHECK_GE(num_computed_tokens_[seq_index], 0)
+        << "negative computed token count";
+    const int32_t scheduled_tokens = num_scheduled_tokens[seq_index];
+    CHECK_GE(scheduled_tokens, 0) << "negative scheduled token count";
+    CHECK_LE(scheduled_tokens,
+             std::numeric_limits<int32_t>::max() - total_scheduled_tokens_)
+        << "scheduled token count exceeds multimodal mask capacity";
+    total_scheduled_tokens_ += scheduled_tokens;
+    per_seq_scheduled_offsets_.emplace_back(total_scheduled_tokens_);
+  }
+}
+
+bool EncoderEmbeddingGatherVisitor::visit(MMDataItem& item) {
+  const auto& state = item.state();
+
+  int32_t seq_index = state.seq_index();
+  CHECK_GE(seq_index, 0);
+  CHECK_LT(static_cast<size_t>(seq_index), num_computed_tokens_.size())
+      << "item sequence index outside scheduled batch";
+
+  auto token_pos = item.state().token_pos();
+  int32_t start_pos = state.schedule_data().start_pos;
+  int32_t end_pos = state.schedule_data().end_pos;
+  // start_pos / end_pos select the scheduled subrange inside this multimodal
+  // item's token span in the prompt. Not every token in that subrange is a real
+  // multimodal token, so mm_token_mask is used to filter out non-multimodal
+  // positions when slicing multimodal embeddings.
+  auto [emb_start, emb_end] =
+      compute_emb_range(start_pos, end_pos, state.mm_token_mask());
+  int32_t computed_tokens_num = num_computed_tokens_[seq_index];
+  int32_t req_start_idx = per_seq_scheduled_offsets_[seq_index];
+  int64_t req_start_pos = static_cast<int64_t>(req_start_idx) +
+                          token_pos.offset - computed_tokens_num + start_pos;
+  int64_t req_end_pos = static_cast<int64_t>(req_start_idx) + token_pos.offset -
+                        computed_tokens_num + end_pos;
+  CHECK_GE(req_start_pos, req_start_idx)
+      << "scatter range starts before its sequence window";
+  CHECK_LE(req_end_pos, per_seq_scheduled_offsets_[seq_index + 1])
+      << "scatter range ends past its sequence window";
+
+  const std::string key = get_embedding_key(item.type());
+  auto emb = item.get<torch::Tensor>(key);
+  if (!emb.has_value()) {
+    LOG(ERROR) << "embedding not found for key: " << key;
+    return false;
+  }
+  torch::Tensor embedding = emb.value();
+  if (embedding.size(0) != state.mm_token_num()) {
+    LOG(ERROR) << "embedding rows do not match the item token count for key: "
+               << key;
+    return false;
+  }
+  if (emb_start < 0 || emb_end < emb_start || emb_end > embedding.size(0)) {
+    LOG(ERROR) << "Scheduled mask selects embedding rows outside " << key;
+    return false;
+  }
+  const auto update_mask = [&](torch::Tensor& mask,
+                               torch::Device& mask_device) {
+    const torch::Device target_device = embedding.device();
+    torch::Tensor item_mask = state.mm_token_mask().slice(
+        /*dim=*/0, /*start=*/start_pos, /*end=*/end_pos);
+    if (!mask.defined()) {
+      // Accumulate on the token mask's device to avoid a per-item D2H; a host
+      // token mask is assembled on pinned memory and uploaded once.
+      const torch::Device source_device = item_mask.device();
+      mask_device = target_device;
+      const auto options =
+          torch::TensorOptions()
+              .dtype(torch::kBool)
+              .device(source_device)
+              .pinned_memory(source_device.is_cpu() && !target_device.is_cpu());
+      mask = torch::zeros({total_scheduled_tokens_}, options);
+    }
+    if (item_mask.device() != mask.device()) {
+      item_mask = item_mask.to(mask.device());
+    }
+    mask.slice(/*dim=*/0, /*start=*/req_start_pos, /*end=*/req_end_pos)
+        .copy_(item_mask);
+  };
+  if (item.type() == MMType::IMAGE) {
+    update_mask(image_mask_, image_mask_device_);
+  } else if (item.type() == MMType::VIDEO) {
+    update_mask(video_mask_, video_mask_device_);
+  } else if (item.type() == MMType::AUDIO) {
+    update_mask(audio_mask_, audio_mask_device_);
+  }
+  datas_[key].emplace_back(
+      embedding.narrow(/*dim=*/0, emb_start, emb_end - emb_start));
+  return true;
+}
+
+bool EncoderEmbeddingGatherVisitor::finish(MMBatchData& mm_data) {
+  MMDict data;
+  torch::Tensor tar;
+  for (auto& [key, value] : datas_) {
+    if (safe_concat(value, tar)) {
+      data[key] = tar;
+    } else {
+      LOG(ERROR) << "safe concat failed.";
+      return false;
+    }
+  }
+  // Upload only a host-assembled mask; a device mask needs no transfer.
+  const auto finalize_mask = [](const torch::Tensor& mask,
+                                const torch::Device& target_device) {
+    return mask.device() == target_device
+               ? mask
+               : mask.to(target_device, /*non_blocking=*/true);
+  };
+  // mask for merge multimodal embeddings into text.
+  if (image_mask_.defined()) {
+    data["image|mask"] = finalize_mask(image_mask_, image_mask_device_);
+  }
+  if (video_mask_.defined()) {
+    data["video|mask"] = finalize_mask(video_mask_, video_mask_device_);
+  }
+  if (audio_mask_.defined()) {
+    data["audio|mask"] = finalize_mask(audio_mask_, audio_mask_device_);
+  }
+  mm_data.replace(data);
+  return true;
+}
+
+bool UpdateMMItemScheduleStateVisitor::visit(MMDataItem& item) {
+  auto& schedule_data = item.mutable_state().mutable_schedule_data();
+  auto& token_pos = item.state().token_pos();
+  int32_t mm_end_idx = token_pos.offset + token_pos.length - 1;
+  int32_t schedule_token_num = q_seq_len_;
+  if (mm_end_idx < computed_token_num_) {
+    return true;
+  }
+  if (token_pos.offset >= computed_token_num_ + schedule_token_num) {
+    return true;
+  }
+  schedule_data.start_pos = std::max(computed_token_num_ - token_pos.offset, 0);
+  schedule_data.end_pos =
+      std::min(computed_token_num_ - token_pos.offset + schedule_token_num,
+               token_pos.length);
+  item.mutable_state().mutable_seq_index() = seq_idx_;
+  scheduled_type_ |= item.type();
+  mm_data_items_.push_back(item);
+  return true;
+}
+
+ProcessorCacheLookupVisitor::ProcessorCacheLookupVisitor(ProcessorCache& cache,
+                                                         size_t item_count)
+    : cache_(cache) {
+  cache_hits_.reserve(item_count);
+  miss_inputs_.reserve(item_count);
+}
+
+bool ProcessorCacheLookupVisitor::visit(const MMInputItem& input) {
+  std::optional<MMDataItem> cache_hit;
+  if (!input.is_embedding() && input.hash_key.has_value()) {
+    cache_hit = cache_.lookup(input.hash_key.value());
+    MULTI_COUNTER_ADD_2_LABELS(mm_cache_lookups_total,
+                               "processor",
+                               cache_hit.has_value() ? "hit" : "miss",
+                               1);
+  }
+  if (!cache_hit.has_value()) {
+    miss_inputs_.emplace_back(input);
+  }
+  cache_hits_.emplace_back(std::move(cache_hit));
+  return true;
+}
+
+ProcessorCacheInsertVisitor::ProcessorCacheInsertVisitor(ProcessorCache& cache)
+    : cache_(cache) {}
+
+bool ProcessorCacheInsertVisitor::visit(MMDataItem& item) {
+  if (!item.is_embedded()) {
+    cache_.insert(item.state().schedule_data().key, item);
+  }
+  return true;
+}
+
+EncoderCacheLookupVisitor::EncoderCacheLookupVisitor(EncoderCache* cache)
+    : cache_(cache) {}
+
+bool EncoderCacheLookupVisitor::visit(MMDataItem& item) {
+  if (item.is_embedded()) {
+    return true;
+  }
+  std::optional<torch::Tensor> cached =
+      cache_->lookup(item.state().schedule_data().key, item.type());
+  MULTI_COUNTER_ADD_2_LABELS(mm_cache_lookups_total,
+                             "encoder",
+                             cached.has_value() ? "hit" : "miss",
+                             1);
+  HISTOGRAM_OBSERVE(encoder_cache_hit_rate, cached.has_value() ? 100 : 0);
+  if (!cached.has_value()) {
+    return true;
+  }
+  item.add(get_embedding_key(item.type()), cached.value());
+  return true;
+}
+
+MMSideOutputCacheVisitor::MMSideOutputCacheVisitor(MMSideOutputCache& cache)
+    : cache_(cache) {}
+
+bool MMSideOutputCacheVisitor::visit(MMData& data) {
+  if (!data.valid() || !data.hold<MMItemVec>()) {
+    return true;
+  }
+  return data.foreach (static_cast<MMDataItem::IVisitor&>(*this));
+}
+
+bool MMSideOutputCacheVisitor::visit(MMDataItem& item) {
+  if (item.type() != MMType::AUDIO) {
+    return true;
+  }
+  const XXH3Key& key = item.state().schedule_data().key;
+  auto ids = item.get<torch::Tensor>("audio|ctc_ids");
+  auto conf = item.get<torch::Tensor>("audio|ctc_conf");
+  if (ids.has_value() && ids->defined() && conf.has_value() &&
+      conf->defined()) {
+    cache_.insert(key, std::move(*ids), std::move(*conf));
+    return true;
+  }
+  auto cached = cache_.lookup(key);
+  if (cached.has_value()) {
+    item.add("audio|ctc_ids", cached->first);
+    item.add("audio|ctc_conf", cached->second);
+  }
+  return true;
+}
+
+MMSideOutputCollectVisitor::MMSideOutputCollectVisitor(int32_t num_sequences) {
+  CHECK_GE(num_sequences, 0);
+  outputs_.resize(num_sequences);
+}
+
+bool MMSideOutputCollectVisitor::visit(MMData& data) {
+  if (!data.valid() || !data.hold<MMItemVec>()) {
+    return true;
+  }
+  return data.foreach (static_cast<MMDataItem::IVisitor&>(*this));
+}
+
+bool MMSideOutputCollectVisitor::visit(MMDataItem& item) {
+  if (item.type() != MMType::AUDIO) {
+    return true;
+  }
+  const auto ids = item.get<torch::Tensor>("audio|ctc_ids");
+  const auto conf = item.get<torch::Tensor>("audio|ctc_conf");
+  if (!ids.has_value() || !ids->defined() || !conf.has_value() ||
+      !conf->defined()) {
+    return true;
+  }
+  // Text-only sequences have no items here, so traversal cannot advance past
+  // their batch slots. Use seq_index to avoid shifting CTC outputs to them.
+  int32_t seq_index = item.state().seq_index();
+  CHECK_GE(seq_index, 0);
+  CHECK_LT(static_cast<size_t>(seq_index), outputs_.size());
+  auto& output = outputs_[seq_index];
+  std::get<std::vector<torch::Tensor>>(
+      output.try_emplace("audio|ctc_ids", std::vector<torch::Tensor>())
+          .first->second)
+      .push_back(*ids);
+  std::get<std::vector<torch::Tensor>>(
+      output.try_emplace("audio|ctc_conf", std::vector<torch::Tensor>())
+          .first->second)
+      .push_back(*conf);
+  return true;
+}
+
+std::vector<MMDict> MMSideOutputCollectVisitor::finish() {
+  return std::move(outputs_);
+}
+
+DropGatheredInputsVisitor::DropGatheredInputsVisitor(const MMDict& gathered)
+    : gathered_(gathered) {}
+
+bool DropGatheredInputsVisitor::visit(MMDataItem& item) {
+  auto& dict = item.mutable_data();
+  // Keep audio_in_video_mask for models (e.g. Qwen3-Omni) that read it
+  // per item from mm_data_vec during encode(); all other gathered inputs
+  // are already consolidated in mm_data.data_.
+  std::erase_if(dict, [&](const auto& entry) {
+    return entry.first != "audio_in_video_mask" &&
+           gathered_.contains(entry.first);
+  });
+  return true;
+}
+
+}  // namespace xllm

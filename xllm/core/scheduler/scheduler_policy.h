@@ -1,0 +1,478 @@
+/* Copyright 2025-2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#pragma once
+
+#include <absl/container/flat_hash_set.h>
+#include <folly/MPMCQueue.h>
+
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <limits>
+#include <list>
+#include <memory>
+#include <span>
+#include <vector>
+
+#include "framework/batch/batch.h"
+#include "framework/block/kv_cache_manager.h"
+#include "framework/request/request.h"
+#include "framework/request/sequence.h"
+#include "scheduler/continuous_scheduler.h"
+#include "scheduler/decode_admission.h"
+#include "scheduler/profile/profile_manager.h"
+#include "scheduler/request_priority_queue.h"
+
+namespace xllm {
+
+class AsyncResponseProcessor;
+class ModelArgs;
+
+// SchedulerState provides explicit access to the scheduler's internal state.
+// The SchedulerPolicy operates solely through this boundary -- it never
+// accesses ContinuousScheduler members directly.
+struct SchedulerState {
+  // Queues (unified -- no separate online/offline distinction).
+  // prefill_queue: holds new prefill requests (kv_cache_tokens_num == 0)
+  // chunk_queue: holds chunked prefill continuations (has partial KV,
+  // preemptible) decode_queue: holds decode requests unified_queue: used by
+  // UnifiedPolicy (all requests in one list)
+  RequestPriorityQueue& prefill_queue;
+  RequestPriorityQueue& chunk_queue;
+  RequestPriorityQueue& decode_queue;
+  std::list<std::shared_ptr<Request>>& unified_queue;
+  std::deque<DecodeRestoreEntry>& decode_restore_waiting;
+
+  // Current batch state (reset each step).
+  std::vector<std::shared_ptr<Request>>& running_requests;
+  std::vector<Sequence*>& running_sequences;
+  std::vector<size_t>& running_sequences_budgets;
+
+  // Infrastructure.
+  KVCacheManager* kv_cache_manager;
+  LinearPrefixAdmissionPolicy* linear_prefix_admission_policy = nullptr;
+  ProfileManager* profile_manager;
+  AsyncResponseProcessor* response_processor;
+  const ModelArgs& model_args;
+
+  // Flags.
+  bool& last_step_prefill;
+
+  // Configuration.
+  const ContinuousScheduler::Options& options;
+  int32_t min_speculative_tokens_required;
+  bool enable_prefix_cache;
+  std::function<void(const std::shared_ptr<Request>&)> release_failed_request =
+      {};
+  // Reject a newly drained request before it enters a scheduling queue.
+  std::function<bool(const std::shared_ptr<Request>&)> reject_queued_request =
+      {};
+  // PD decode admission gate; nullptr when host restore is not available.
+  DecodeAdmission* decode_admission = nullptr;
+  RequestTiming::TimePoint scheduled_timestamp;
+  // Freeze ingress before reading the round clock. Later arrivals must not
+  // acquire a SCHEDULED timestamp earlier than their QUEUED event.
+  size_t ingress_request_count = std::numeric_limits<size_t>::max();
+  DPRequestLoad* dp_request_load = nullptr;
+  // In-flight groups are owned outside running_requests and cannot be selected.
+  // Retired ranks stay busy forever; has_active_dp_groups tracks whether any
+  // group is still executing and may free KV, so no-fit verdicts only defer
+  // while a live group exists.
+  std::vector<char> busy_dp_ranks;
+  bool has_active_dp_groups = false;
+  bool has_pending_async_block_release = false;
+  bool admit_new_prefill = true;
+  // Dispatched PD Prefill requests can still use local KV and the reservation.
+  std::span<const std::shared_ptr<Request>> in_flight_prefill_requests = {};
+
+  bool pending_async_block_release() const {
+    return has_pending_async_block_release ||
+           (kv_cache_manager != nullptr &&
+            kv_cache_manager->has_pending_async_block_release());
+  }
+};
+
+// ScheduleBudget tracks the remaining resources for the current scheduling
+// step. Methods consume from these budgets as they add sequences to the batch.
+struct ScheduleBudget {
+  size_t remaining_token_budget;
+  size_t remaining_seq_budget;
+  double latency_budget;
+  double estimate_latency;
+  size_t num_preempted_requests;
+  // Per-DP-group fair budget (enable_dp_fair_token_budget on disagg PD
+  // PREFILL instances). Empty when disabled; otherwise sized dp_size, holding
+  // the per-group token cap and the tokens charged to each group in the
+  // current scheduling round.
+  std::vector<size_t> dp_group_token_caps;
+  std::vector<size_t> dp_group_token_used;
+  // Independent facts: a round can encounter both constraints as policy
+  // tries different queues or preempts another request.
+  bool candidate_exceeded_budget = false;
+  bool candidate_lacked_blocks = false;
+};
+
+inline bool budget_exhausted(const ScheduleBudget& budget) {
+  return budget.remaining_token_budget == 0 ||
+         budget.remaining_seq_budget == 0 ||
+         budget.latency_budget <= budget.estimate_latency;
+}
+
+// Per-DP-rank decode work of every running or queued request: the decode
+// reserve of each sequence, plus the blocks a prefill-stage sequence (e.g. an
+// in-flight host restore) still needs to reach its full length.
+DecodeRankLoad compute_decode_rank_load(const SchedulerState& state,
+                                        int32_t reserved_tokens);
+
+// Selects which concrete policy to instantiate.
+// Determined by BatchMode: enable_mix_batch × priority_strategy.
+enum class SchedulerPolicyKind {
+  PREFILL_FIRST,  // !enable_mix_batch: prefill and decode never share a batch
+  DECODE_FIRST,   // enable_mix_batch + fcfs/priority/deadline: decode fills
+                  // first
+  UNIFIED,  // enable_mix_batch + multi_slo_and_prio: unified queue scheduling
+};
+
+// SchedulerPolicy is the abstract base for batch-assembly strategies.
+//
+// ContinuousScheduler owns a SchedulerPolicy and calls prepare_batch() each
+// step. The policy handles: requeue previous running requests → schedule new
+// batch. Which concrete policy is instantiated depends on BatchMode (see
+// continuous_scheduler.h).
+//
+// Common scheduling primitives (schedule_prefill_from_queue,
+// schedule_decode_from_queue, token computation, block allocation, preemption)
+// live in the base class. Each subclass only implements the top-level
+// scheduling order and queue management strategy.
+// Single source of truth for token-granular waiting on received embeddings:
+// when true, a prefill chunk may start as soon as the embeddings it reads have
+// arrived, so the scheduler hands EmbeddingSpan lists to
+// start_embedding_receive() and SchedulerPolicy::allocate_for_prefill() stops a
+// chunk at the first missing input. Token granularity needs every prefill chunk
+// to go through allocate_for_prefill on a single, unsplit prompt:
+//   - UnifiedPolicy (mix batch + multi_slo_and_prio) allocates chunks itself
+//     and admits inputs at request granularity.
+//   - nnodes > 1 spreads prompt tokens over nodes the coordinator does not
+//     track here.
+//   - speculative tokens extend the chunk past the host-visible prompt and
+//     read positions the receive state does not cover.
+// Other configurations wait for every received embedding before prefill.
+bool supports_chunked_embedding_receive(
+    const BatchMode& batch_mode,
+    const ContinuousScheduler::Options& options);
+
+class SchedulerPolicy {
+ public:
+  SchedulerPolicy(const BatchMode& mode,
+                  const ContinuousScheduler::Options& options);
+  virtual ~SchedulerPolicy() = default;
+
+  // The strategy-specific scheduling logic.
+  // Called by ContinuousScheduler::prepare_batch() after drain + budget init.
+  virtual void schedule(SchedulerState& state,
+                        ScheduleBudget& budget,
+                        std::vector<std::shared_ptr<Request>>& finished) = 0;
+
+  // Common phases called by ContinuousScheduler::prepare_batch().
+  virtual void drain_request_queue(
+      SchedulerState& state,
+      folly::MPMCQueue<std::shared_ptr<Request>>& request_queue);
+  // The optional sweep is set only by ordinary PD Prefill cancellation.
+  std::vector<std::shared_ptr<Request>> collect_finished(
+      SchedulerState& state,
+      bool sweep_prefill_cancellations = false);
+  void report_metrics(const SchedulerState& state,
+                      double elapsed_seconds,
+                      size_t num_preempted_requests);
+  // Publishes this step's decode load to the PD decode admission gate.
+  void publish_decode_load(const SchedulerState& state);
+  // Received inputs live on one DP rank, so each request is pinned before its
+  // receive starts. Uses the load and prefix-hit routing of prefill admission.
+  void pin_receive_dp_rank(
+      const std::vector<std::shared_ptr<Request>>& requests,
+      const SchedulerState& state);
+
+  // Consume a terminal request slot; only reclaim resources and append to
+  // finished once the request has no in-flight batch keeping it alive.
+
+  // Skip connection polling only when this request was polled in the same
+  // collection pass. Terminal state is still checked again before retirement.
+  bool collect_terminal(std::shared_ptr<Request>& request,
+                        SchedulerState& state,
+                        std::vector<std::shared_ptr<Request>>& finished,
+                        bool connection_status_updated = false);
+
+ protected:
+  // ===== Common phases (internal) =====
+  // A pure PD Decode instance cannot replay an evicted request locally.
+  bool fail_preempted_pd_decode(const std::shared_ptr<Request>& request,
+                                SchedulerState& state);
+
+  // ===== Common phases (internal) =====
+  // Called after policy requeue; reset batch state and append new FCFS decode
+  // handoffs behind all existing waiters and requeued requests.
+  void reset_batch_state(SchedulerState& state);
+  void track_dp_request(const std::shared_ptr<Request>& request,
+                        const SchedulerState& state);
+  bool supports_load_aware_routing(const SchedulerState& state) const;
+  bool bind_prefill_dp(const std::shared_ptr<Request>& request,
+                       const SchedulerState& state,
+                       const std::vector<size_t>& reserved_footprint = {});
+  // Least-loaded eligible rank, or the best prefix hit when loads are
+  // balanced; -1 when no rank is eligible. `pending_per_dp` adds load not yet
+  // tracked by state.dp_request_load.
+  int32_t choose_prefill_dp_rank(const Sequence& sequence,
+                                 const SchedulerState& state,
+                                 const std::vector<size_t>& reserved_footprint,
+                                 const std::vector<size_t>& pending_per_dp);
+  void mark_dp_running(const std::shared_ptr<Request>& request,
+                       const SchedulerState& state);
+  void mark_dp_waiting(const std::shared_ptr<Request>& request,
+                       const SchedulerState& state);
+  void remove_dp_request(const std::shared_ptr<Request>& request,
+                         const SchedulerState& state);
+
+  // ===== Running request state update =====
+  void handle_running_requests(const std::shared_ptr<Request>& request,
+                               SchedulerState& state);
+
+  // Adjusts latency budget and reorders queues based on SLO urgency.
+  // Default: no-op. Subclasses override for multi_slo_and_prio scheduling.
+  // second_queue can be nullptr if only one queue needs processing.
+  virtual void adjust_latency_budget_and_reorder(
+      RequestPriorityQueue* first_queue,
+      RequestPriorityQueue* second_queue,
+      double& latency_budget,
+      bool for_prefill,
+      const SchedulerState& state);
+
+  // ===== Prefill scheduling =====
+  void schedule_prefill_from_queue(
+      RequestPriorityQueue* queue,
+      SchedulerState& state,
+      ScheduleBudget& budget,
+      std::vector<std::shared_ptr<Request>>& finished,
+      std::vector<size_t>& reserved_full_footprint);
+  int32_t select_prefill_dp_rank(const Sequence* sequence,
+                                 const SchedulerState& state,
+                                 const ScheduleBudget* budget = nullptr,
+                                 size_t required_tokens = 1) const;
+  bool should_limit_prefill_requests(const SchedulerState& state) const;
+  size_t compute_prefill_tokens(Sequence* seq,
+                                size_t remaining_budget,
+                                const SchedulerState& state);
+  enum class PrefillAllocation : int8_t {
+    ALLOCATED = 0,
+    NO_BLOCKS = 1,
+    WAIT_EMBEDDING = 2,
+  };
+  PrefillAllocation allocate_for_prefill(Sequence* seq,
+                                         size_t token_budget,
+                                         size_t* actual_tokens,
+                                         SchedulerState& state,
+                                         bool skip_shared = false);
+  void allocate_shared_blocks_for(Sequence* seq, SchedulerState& state);
+  // Restores preempted PD decode requests from host cache in FIFO order per
+  // DP rank, as many per step as headroom and budget allow.
+  void schedule_decode_restore(SchedulerState& state, ScheduleBudget& budget);
+  enum class RestoreOutcome : int8_t {
+    RESTORED = 0,
+    NO_ROOM = 1,
+    OUT_OF_BUDGET = 2,
+  };
+  // Restores `request` into this step's batch when its rank has headroom for
+  // the blocks `load` already commits plus the request's full footprint and
+  // own reserve. `load` then accounts for the restored request.
+  RestoreOutcome try_restore(const std::shared_ptr<Request>& request,
+                             bool rank_idle,
+                             DecodeRankLoad& load,
+                             SchedulerState& state,
+                             ScheduleBudget& budget);
+
+  // ===== Decode scheduling =====
+  void schedule_decode_from_queue(
+      RequestPriorityQueue* queue,
+      SchedulerState& state,
+      ScheduleBudget& budget,
+      std::vector<std::shared_ptr<Request>>& finished);
+
+  // ===== Preemption and error handling =====
+  void handle_unschedulable_head(
+      RequestPriorityQueue* queue,
+      SchedulerState& state,
+      std::vector<std::shared_ptr<Request>>& finished,
+      bool budget_exhausted,
+      bool blocks_exhausted,
+      bool head_over_budget);
+  void handle_abnormal_decode_request(
+      RequestPriorityQueue* queue,
+      SchedulerState& state,
+      ScheduleBudget& budget,
+      std::shared_ptr<Request>& request,
+      const std::vector<Sequence*>& candidate_sequences,
+      const std::vector<size_t>& candidate_token_budgets,
+      size_t allocated_tokens,
+      size_t allocated_seqs,
+      double allocated_estimate_latency,
+      bool budget_exhausted);
+  bool should_wait_for_decode_restore(const std::shared_ptr<Request>& request,
+                                      const SchedulerState& state) const;
+  void enqueue_decode_restore(const std::shared_ptr<Request>& request,
+                              SchedulerState& state,
+                              bool to_front = false);
+  // Preempts `request` to the restore queue. An in-flight restore goes back
+  // to the head so restores stay FIFO.
+  void requeue_preempted(const std::shared_ptr<Request>& request,
+                         SchedulerState& state);
+  void maybe_reopen_decode_admission(SchedulerState& state);
+  void prune_inflight_restores();
+  bool is_inflight_restore(const Request* request) const;
+  void forget_inflight_restore(const Request* request);
+  bool requires_multimodal_recompute(Request& request) const;
+  void fail_decode_restore(std::shared_ptr<Request> request,
+                           absl::Time started_at,
+                           SchedulerState& state);
+  bool has_blocked_decode(const SchedulerState& state) const;
+
+  // ===== Helpers =====
+  void cache_in_batch_prefix(const std::vector<Sequence*>& sequences,
+                             const std::vector<size_t>& token_budgets,
+                             SchedulerState& state);
+  void clear_mtp_bootstrap(Request* request, const SchedulerState& state);
+
+  // Adapter-affinity gate for decode batches. Tracks the distinct adapter
+  // ids admitted in the batch under construction (base=0 occupies a slot too)
+  // and defers requests that would push the batch past K distinct adapters.
+  // The fast forward path needs one non-zero adapter and no base mixed in, so
+  // K=1 keeps the batch strictly on it; K>=2 admits mixed batches (slow
+  // path) as a capacity release valve. Anti-starvation is wall-clock based:
+  // a request whose age exceeds max_wait_ms is force-admitted.
+  struct AffinityGate {
+    enum Decision { ADMIT, DEFER, FORCE_ADMIT };
+    absl::flat_hash_set<uint64_t> active_ids;
+    int32_t K = 1;
+    int32_t max_wait_ms = 200;
+    bool enabled = false;
+
+    Decision decide(uint64_t aid, int32_t elapsed_ms) const {
+      if (!enabled) return ADMIT;
+      if (active_ids.contains(aid)) return ADMIT;
+      if (static_cast<int32_t>(active_ids.size()) < K) return ADMIT;
+      if (elapsed_ms >= max_wait_ms) return FORCE_ADMIT;
+      return DEFER;
+    }
+    void record_admit(uint64_t aid) { active_ids.insert(aid); }
+    size_t size() const { return active_ids.size(); }
+  };
+
+  BatchMode batch_mode_;
+  size_t dp_routing_cursor_ = 0;
+  const ContinuousScheduler::Options& options_;
+  // Restored requests still in prefill stage. Admission stays paused until
+  // they reach decode so new arrivals cannot take their blocks.
+  std::vector<std::shared_ptr<Request>> inflight_restores_;
+  // The decode the last decode pass could not give blocks to. Freed blocks go
+  // to it before any restore starts.
+  std::weak_ptr<Request> blocked_decode_;
+
+ private:
+  // Owned between drain and reset_batch_state. collect_finished checks these
+  // requests so termination before requeue uses the same cleanup as running.
+  std::vector<std::shared_ptr<Request>> pending_decode_handoffs_;
+};
+
+// =============================================================================
+// Concrete policies
+// =============================================================================
+
+// PrefillFirstPolicy: exclusive batch mode (!enable_mix_batch).
+// Each batch is either all-prefill or all-decode, never mixed.
+// Prefill is prioritized; decode only runs when no prefill is available.
+// Supports all priority_strategy values for per-queue ordering.
+class PrefillFirstPolicy : public SchedulerPolicy {
+ public:
+  using SchedulerPolicy::SchedulerPolicy;
+
+  void schedule(SchedulerState& state,
+                ScheduleBudget& budget,
+                std::vector<std::shared_ptr<Request>>& finished) override;
+
+  void adjust_latency_budget_and_reorder(RequestPriorityQueue* first_queue,
+                                         RequestPriorityQueue* second_queue,
+                                         double& latency_budget,
+                                         bool for_prefill,
+                                         const SchedulerState& state) override;
+};
+
+// DecodeFirstPolicy: mixed batch mode with fcfs/priority/deadline.
+// Decode requests fill the batch first ("decode-maximal batching"),
+// remaining token budget goes to chunked prefill.
+// Implements the Sarathi-Serve strategy (arxiv 2403.02310).
+class DecodeFirstPolicy : public SchedulerPolicy {
+ public:
+  using SchedulerPolicy::SchedulerPolicy;
+
+  void schedule(SchedulerState& state,
+                ScheduleBudget& budget,
+                std::vector<std::shared_ptr<Request>>& finished) override;
+
+ private:
+  void redistribute_remaining_budget(SchedulerState& state,
+                                     ScheduleBudget& budget,
+                                     std::vector<Sequence*>& prefill_seqs);
+};
+
+// UnifiedPolicy: prefill and decode requests are merged into a single queue
+// and sorted/scheduled together, regardless of their stage.
+// Currently used for multi_slo_and_prio (multi-priority multi-SLO scheduling),
+// where high-priority decode and prefill both rank above low-priority requests.
+// Developers can inherit this class to implement custom unified scheduling
+// strategies.
+class UnifiedPolicy : public SchedulerPolicy {
+ public:
+  using SchedulerPolicy::SchedulerPolicy;
+
+  void drain_request_queue(
+      SchedulerState& state,
+      folly::MPMCQueue<std::shared_ptr<Request>>& request_queue) override;
+
+  void schedule(SchedulerState& state,
+                ScheduleBudget& budget,
+                std::vector<std::shared_ptr<Request>>& finished) override;
+
+ private:
+  void schedule_from_unified_queue(
+      std::list<std::shared_ptr<Request>>& unified,
+      SchedulerState& state,
+      ScheduleBudget& budget,
+      std::vector<std::shared_ptr<Request>>& finished);
+  void get_latency_budget_and_request_order(
+      std::list<std::shared_ptr<Request>>& queue,
+      double& latency_budget,
+      const SchedulerState& state);
+  int32_t get_max_chunk(Sequence* sequence,
+                        size_t num_tokens,
+                        size_t kv_cache_tokens_num,
+                        int32_t latency_budget,
+                        const SchedulerState& state);
+};
+
+// Factory function: creates the appropriate policy based on BatchMode.
+std::unique_ptr<SchedulerPolicy> create_scheduler_policy(
+    const BatchMode& mode,
+    const ContinuousScheduler::Options& options);
+
+}  // namespace xllm

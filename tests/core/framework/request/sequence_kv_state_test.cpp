@@ -1,0 +1,143 @@
+/* Copyright 2025-2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include "framework/request/sequence_kv_state.h"
+
+#include <gtest/gtest.h>
+
+namespace xllm {
+
+TEST(KVCacheStateTest, LinearBlocksKeepLogicalSlotsAsKvProgresses) {
+  KVCacheState state;
+  state.add_blocks(BlockType::LINEAR, std::vector<Block>{Block(1, nullptr)});
+  state.set_kv_cache_tokens_num(4);
+  state.add_blocks(BlockType::LINEAR,
+                   std::vector<Block>{Block(), Block(2, nullptr)});
+  state.set_kv_cache_tokens_num(8);
+  ASSERT_EQ(state.num_blocks(BlockType::LINEAR), 3u);
+  EXPECT_EQ(state.blocks(BlockType::LINEAR)[0].id(), 1);
+  EXPECT_FALSE(state.blocks(BlockType::LINEAR)[1].is_valid());
+  EXPECT_EQ(state.blocks(BlockType::LINEAR)[2].id(), 2);
+  EXPECT_EQ(state.last_block_id(BlockType::LINEAR), 2);
+}
+
+TEST(KVCacheStateTest, SparseNonLinearMountKeepsLogicalLength) {
+  KVCacheState state;
+  state.mount_composite_shared(
+      BlockType::SWA,
+      {Block(), Block(), Block(/*id=*/4, /*allocator=*/nullptr)});
+
+  EXPECT_EQ(state.shared_blocks_num(BlockType::SWA), 3u);
+  EXPECT_EQ(state.num_cached_blocks(BlockType::SWA), 3u);
+}
+
+TEST(KVCacheStateTest, SparseReplacementSeparatesSharedCountFromCacheCursor) {
+  KVCacheState state;
+  state.replace_composite_blocks(
+      BlockType::LINEAR,
+      {Block(), Block(), Block(/*id=*/9, /*allocator=*/nullptr)},
+      /*num_shared_blocks=*/1,
+      /*cache_publish_cursor=*/3);
+
+  EXPECT_EQ(state.shared_blocks_num(BlockType::LINEAR), 0u);
+  EXPECT_EQ(state.num_cached_blocks(BlockType::LINEAR), 0u);
+  EXPECT_EQ(state.shared_tokens_num(), 0u);
+}
+
+TEST(KVCacheStateTest, TransferCursorTracksAndResets) {
+  KVCacheState state;
+  EXPECT_EQ(state.next_transfer_block_idx(), 0u);
+
+  state.set_next_transfer_block_idx(2);
+  EXPECT_EQ(state.next_transfer_block_idx(), 2u);
+
+  state.advance_transfer_block_idx(5);
+  EXPECT_EQ(state.next_transfer_block_idx(), 5u);
+
+  state.advance_transfer_block_idx(3);
+  EXPECT_EQ(state.next_transfer_block_idx(), 5u);
+
+  state.reset();
+  EXPECT_EQ(state.next_transfer_block_idx(), 0u);
+}
+
+TEST(KVCacheStateTest, ResetClearsBeamSourceState) {
+  KVCacheState state;
+  Block block(/*id=*/1, /*allocator=*/nullptr);
+  const std::vector<Block> src_blocks{block};
+
+  state.set_src_blocks(src_blocks, /*need_swap=*/true);
+  EXPECT_FALSE(state.src_blocks().empty());
+  EXPECT_TRUE(state.need_swap());
+
+  state.reset();
+  EXPECT_TRUE(state.src_blocks().empty());
+  EXPECT_FALSE(state.need_swap());
+}
+
+TEST(KVCacheStateTest, PrefixMatchStateIsIndependentAndMovable) {
+  KVCacheState state;
+  EXPECT_FALSE(state.prefix_cache_matched());
+  state.set_prefix_cache_matched();
+  EXPECT_TRUE(state.prefix_cache_matched());
+
+  state.add_blocks(BlockType::KV,
+                   std::vector<Block>{Block(/*id=*/7, /*allocator=*/nullptr)});
+  std::vector<Block> moved = state.take_blocks(BlockType::KV);
+  ASSERT_EQ(moved.size(), 1u);
+  EXPECT_FALSE(state.has_any_blocks());
+  EXPECT_TRUE(state.prefix_cache_matched());
+
+  state.reset();
+  EXPECT_FALSE(state.prefix_cache_matched());
+}
+
+// Cache-bearing types include the compressed-cache variants; EMBEDDING is a
+// per-sequence resource and must not make a sequence look cached.
+TEST(KVCacheStateTest, HasAnyBlocksIgnoresEmbedding) {
+  auto make_block = [](int32_t id) {
+    return std::vector<Block>{Block(id, /*manager=*/nullptr)};
+  };
+
+  // Empty state.
+  {
+    KVCacheState state;
+    EXPECT_FALSE(state.has_any_blocks());
+  }
+
+  // EMBEDDING-only must NOT count as cache.
+  {
+    KVCacheState state;
+    state.add_blocks(BlockType::EMBEDDING, make_block(1));
+    EXPECT_FALSE(state.has_any_blocks());
+  }
+
+  // Each cache-bearing type alone counts.
+  for (const BlockType type : {BlockType::KV, BlockType::SWA}) {
+    KVCacheState state;
+    state.add_blocks(type, make_block(2));
+    EXPECT_TRUE(state.has_any_blocks()) << "type=" << static_cast<int>(type);
+  }
+
+  // A window-only model still owns cache blocks.
+  {
+    KVCacheState state;
+    state.add_blocks(BlockType::SWA, make_block(3));
+    state.add_blocks(BlockType::EMBEDDING, make_block(6));
+    EXPECT_TRUE(state.has_any_blocks());
+  }
+}
+
+}  // namespace xllm

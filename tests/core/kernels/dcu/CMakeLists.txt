@@ -1,0 +1,93 @@
+include(cc_test)
+
+cc_test(
+  NAME
+    activation_dcu_test
+  SRCS
+    activation_test.cpp
+  DEPS
+    :dcu_kernels
+    hip::host
+    torch
+    GTest::gtest_main
+    glog::glog
+)
+cc_test(
+  NAME
+    norm_dcu_test
+  SRCS
+    norm_test.cpp
+  DEPS
+    :dcu_kernels
+    hip::host
+    torch
+    GTest::gtest_main
+    glog::glog
+)
+cc_test(
+  NAME
+    rope_dcu_test
+  SRCS
+    rope_test.cpp
+  DEPS
+    :dcu_kernels
+    hip::host
+    torch
+    GTest::gtest_main
+    glog::glog
+)
+option(XLLM_ENABLE_DCU_BLOCK_COPY_TEST
+       "Build and register the optional DCU block_copy correctness test"
+       OFF
+)
+
+if(XLLM_ENABLE_DCU_BLOCK_COPY_TEST)
+  cc_test(
+    NAME
+      block_copy_dcu_test
+    SRCS
+      block_copy_test.cpp
+    DEPS
+      :dcu_kernels
+      hip::host
+      torch
+      GTest::gtest_main
+  )
+endif()
+
+cc_test(
+  NAME
+    fused_qknorm_rope_dcu_test
+  SRCS
+    fused_qknorm_rope_test.cpp
+  DEPS
+    :dcu_kernels
+    hip::host
+    torch
+    GTest::gtest_main
+    glog::glog
+)
+cc_test(
+  NAME
+    matmul_dcu_test
+  SRCS
+    matmul_test.cpp
+  DEPS
+    :dcu_kernels
+    hip::host
+    torch
+    GTest::gtest_main
+    glog::glog
+)
+cc_test(
+  NAME
+    reshape_paged_cache_dcu_test
+  SRCS
+    reshape_paged_cache_test.cpp
+  DEPS
+    :dcu_kernels
+    hip::host
+    torch
+    GTest::gtest_main
+    glog::glog
+)

@@ -1,0 +1,64 @@
+include(cc_library)
+
+# MUSA layers - FlashInfer/Mate path
+set(_MUSA_LAYERS_HDRS
+  attention.h
+  flashinfer_attention.h
+  ../cuda/base_attention_impl.h
+  qwen3_gated_delta_net_base.h
+  qwen3_next_attention.h
+  pcp_context.h
+  qwen3_next_gated_delta_net.h
+  qwen3_next_hybrid_decoder_layer_base.h
+  qwen3_next_decoder_layer_impl.h
+  qwen3_5_decoder_layer_impl.h
+  qwen3_vision_attention.h
+  qwen3_5_fused_moe.h
+  rms_norm_gated.h
+)
+set(_MUSA_LAYERS_SRCS
+  attention.cpp
+  flashinfer_attention.cpp
+  qwen3_gated_delta_net_base.cpp
+  qwen3_next_attention.cpp
+  pcp_context.cpp
+  qwen3_next_gated_delta_net.cpp
+  qwen3_next_hybrid_decoder_layer_base.cpp
+  qwen3_next_decoder_layer_impl.cpp
+  qwen3_5_decoder_layer_impl.cpp
+  qwen3_vision_attention.cpp
+  qwen3_5_fused_moe.cpp
+  rms_norm_gated.cpp
+)
+set(_MUSA_LAYERS_DEPS
+  :cuda_kernels
+  :common_layers
+  :model
+  :kernels
+  :parallel_state
+  :state_dict
+  :kv_cache
+  :prefix_cache
+  :block
+  glog::glog
+  gflags::gflags
+  torch
+)
+
+cc_library(
+  NAME
+    musa_layers
+  HDRS
+    ${_MUSA_LAYERS_HDRS}
+  SRCS
+    ${_MUSA_LAYERS_SRCS}
+  DEPS
+    "-Wl,--whole-archive"
+    "-Wl,--no-whole-archive"
+    ${_MUSA_LAYERS_DEPS}
+)
+
+# musa_layers and common_layers reference each other's layer-registration
+# symbols under USE_MUSA (see xllm/core/layers/common/CMakeLists.txt); scan the
+# static-library cycle four times so later link passes resolve those symbols.
+set_property(TARGET musa_layers PROPERTY LINK_INTERFACE_MULTIPLICITY 4)

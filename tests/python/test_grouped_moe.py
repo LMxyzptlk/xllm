@@ -1,0 +1,639 @@
+# Copyright 2026 The xLLM Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Contracts for the NPU grouped MoE paths."""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+import torch
+
+_REPO_ROOT = Path(__file__).parents[2]
+
+
+def _load_npu_moe_module():
+    path = _REPO_ROOT / "xllm/python/kernels_npu/moe.py"
+    spec = importlib.util.spec_from_file_location("pr5_npu_moe", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("execution_path", ("grouped", "expert", "split"))
+@pytest.mark.parametrize("routing_dtype", (torch.bfloat16, torch.float32))
+def test_grouped_moe_uses_caller_prepared_dtypes(
+    monkeypatch: pytest.MonkeyPatch,
+    execution_path: str,
+    routing_dtype: torch.dtype,
+) -> None:
+    moe = _load_npu_moe_module()
+    hidden = torch.ones(2, 8, dtype=torch.bfloat16)
+    topk_weights = torch.tensor([[0.1234, 0.8766], [0.5432, 0.4568]], dtype=routing_dtype)
+    topk_ids = torch.zeros(2, 2, dtype=torch.int32)
+    quantized = torch.zeros(4, 8, dtype=torch.int8)
+    row_ids = torch.arange(4, dtype=torch.int32)
+    expert_tokens = torch.tensor([1, 2, 3, 4], dtype=torch.int64)
+    input_scale = torch.ones(4)
+    activated = torch.zeros(4, 16, dtype=torch.int8)
+    activation_scale = torch.ones(4)
+    down_scale = torch.ones(4, 8, dtype=torch.bfloat16)
+    expert_output = torch.zeros(4, 8, dtype=torch.bfloat16)
+    expected = torch.zeros_like(hidden)
+    group_matmul = MagicMock(return_value=[expert_output])
+    for tensor in (down_scale, topk_ids, expert_tokens):
+        monkeypatch.setattr(
+            tensor,
+            "to",
+            MagicMock(side_effect=AssertionError("MoE must consume prepared scales and native routing dtypes")),
+        )
+    monkeypatch.setattr(
+        moe.torch_npu,
+        "npu_moe_gating_top_k",
+        MagicMock(return_value=(topk_weights, topk_ids, None)),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        moe.torch_npu,
+        "npu_moe_init_routing_v2",
+        MagicMock(return_value=(quantized, row_ids, expert_tokens, input_scale)),
+        raising=False,
+    )
+    monkeypatch.setattr(moe, "_grouped_matmul_swiglu_quant_v2", MagicMock(return_value=(activated, activation_scale)))
+    monkeypatch.setattr(torch.ops.npu, "npu_grouped_matmul", group_matmul, raising=False)
+    token_unpermute = MagicMock(return_value=expected)
+    monkeypatch.setattr(moe.torch_npu, "npu_moe_token_unpermute", token_unpermute, raising=False)
+
+    w13 = torch.zeros(4, 8, 32, dtype=torch.int8)
+    w2 = torch.zeros(4, 16, 8, dtype=torch.int8)
+    w13_scale = torch.ones(4, 32)
+    if execution_path == "grouped":
+        result = moe.grouped_moe(
+            hidden,
+            torch.zeros(2, 4, dtype=routing_dtype),
+            w13,
+            w2,
+            w13_scale,
+            down_scale,
+            None,
+            topk=2,
+            topk_group=1,
+            num_expert_groups=1,
+            renormalize=True,
+            routed_scaling_factor=1.0,
+            expert_tokens_num_type=1,
+            group_list_type=1,
+        )
+    elif execution_path == "expert":
+        result = moe.moe_expert_compute(hidden, topk_weights, topk_ids, w13, w2, w13_scale, down_scale, 2)
+    else:
+        dispatched, indices, groups, input_scales = moe.moe_token_dispatch(hidden, topk_ids, 2, 4)
+        activations, scales = moe.moe_gmm1(dispatched, w13, w13_scale, input_scales, groups)
+        result = moe.moe_gmm2_combine(activations, scales, w2, down_scale, groups, indices, topk_weights)
+
+    group_matmul.assert_called_once()
+    assert group_matmul.call_args.kwargs["scale"][0] is down_scale
+    assert group_matmul.call_args.kwargs["per_token_scale"][0] is activation_scale
+    assert group_matmul.call_args.kwargs["group_list"] is expert_tokens
+    torch.testing.assert_close(token_unpermute.call_args.kwargs["probs"], topk_weights.to(torch.bfloat16))
+    torch.testing.assert_close(result, expected)
+
+
+@pytest.mark.parametrize("routing_dtype", (torch.bfloat16, torch.float32))
+def test_selected_expert_moe_matches_native_call_contract(
+    monkeypatch: pytest.MonkeyPatch,
+    routing_dtype: torch.dtype,
+) -> None:
+    from xllm.python import kernels
+
+    moe = _load_npu_moe_module()
+
+    hidden = torch.empty(3, 16, dtype=torch.bfloat16)
+    topk_weights = torch.tensor([[0.1234, 0.8766], [0.5432, 0.4568], [0.2345, 0.7655]], dtype=routing_dtype)
+    topk_ids = torch.tensor([[4, 0], [5, 9], [7, 6]], dtype=torch.int32)
+    monkeypatch.setattr(topk_ids, "to", MagicMock(side_effect=AssertionError("Routing IDs already use INT32")))
+    expanded = torch.empty(6, 16, dtype=torch.bfloat16)
+    row_ids = torch.arange(6, dtype=torch.int32)
+    expert_tokens = torch.tensor([1, 3, 5, 6, 7, 8], dtype=torch.int64)
+    quantized = torch.empty(6, 16, dtype=torch.int8)
+    input_scale = torch.empty(6, dtype=torch.float32)
+    gemm1 = torch.empty(6, 32, dtype=torch.int32)
+    activated = torch.empty(6, 16, dtype=torch.int8)
+    activation_scale = torch.empty(6, dtype=torch.float32)
+    gemm2 = torch.empty(6, 16, dtype=torch.bfloat16)
+    down_scale = torch.ones(4, 16, dtype=torch.bfloat16)
+    monkeypatch.setattr(
+        down_scale,
+        "to",
+        MagicMock(side_effect=AssertionError("MoE must not convert the caller-prepared down scale")),
+    )
+    calls: list[tuple[str, object]] = []
+
+    def init_routing(*args, **kwargs):
+        calls.append(("routing", kwargs))
+        return expanded, row_ids, expert_tokens, torch.empty(0)
+
+    def dynamic_quant(value):
+        assert value is expanded
+        calls.append(("dynamic_quant", value))
+        return quantized, input_scale
+
+    def dequant_swiglu_quant(**kwargs):
+        calls.append(("dequant_swiglu_quant", kwargs))
+        return activated, activation_scale
+
+    gemm_calls: list[dict[str, object]] = []
+
+    def group_gemm(**kwargs):
+        gemm_calls.append(kwargs)
+        return gemm1 if len(gemm_calls) == 1 else gemm2
+
+    def token_unpermute(**kwargs):
+        calls.append(("unpermute", kwargs))
+        return hidden
+
+    monkeypatch.setattr(moe, "_group_gemm", group_gemm)
+    monkeypatch.setattr(moe.torch_npu, "npu_moe_init_routing_v2", init_routing)
+    monkeypatch.setattr(moe.torch_npu, "npu_moe_token_unpermute", token_unpermute)
+    monkeypatch.setattr(kernels, "dynamic_quant", dynamic_quant, raising=False)
+    monkeypatch.setattr(kernels, "dequant_swiglu_quant", dequant_swiglu_quant, raising=False)
+
+    result = moe._grouped_moe_with_selected_experts_impl(
+        hidden,
+        topk_weights,
+        topk_ids,
+        torch.empty(4, 16, 32, dtype=torch.int8),
+        torch.empty(4, 16, 16, dtype=torch.int8),
+        torch.empty(4, 32),
+        down_scale,
+        num_total_experts=16,
+        start_expert_id=4,
+        num_experts_per_rank=4,
+        swiglu_limit=7.0,
+    )
+
+    assert result is hidden
+    routing = dict(calls)["routing"]
+    assert isinstance(routing, dict)
+    assert routing["active_expert_range"] == [4, 8]
+    assert routing["expert_num"] == 16
+    assert routing["quant_mode"] == -1
+
+    assert len(gemm_calls) == 2
+    assert gemm_calls[0]["scale"] is None
+    assert gemm_calls[0]["per_token_scale"] is None
+    assert gemm_calls[0]["output_dtype"] == torch.int32
+    assert gemm_calls[1]["scale"] is down_scale
+    assert gemm_calls[1]["per_token_scale"] is activation_scale
+    assert gemm_calls[1]["output_dtype"] == torch.bfloat16
+    assert all(torch.equal(call["group_list"], expert_tokens[:4]) for call in gemm_calls)
+    assert all(call["group_list"].numel() == 4 for call in gemm_calls)
+    assert all(call["group_list_type"] == 1 for call in gemm_calls)
+
+    # V2 provider: custom_xllm_math/op_api/lib/libcust_opapi.so.
+    dequant = dict(calls)["dequant_swiglu_quant"]
+    assert isinstance(dequant, dict)
+    assert dequant["x"] is gemm1
+    assert dequant["activation_scale"] is input_scale
+    assert torch.equal(dequant["group_index"], expert_tokens[:4])
+    assert dequant["clamp_limit"] == 7.0
+    assert dequant["swiglu_mode"] == 1
+    assert dequant["activate_left"] is True
+    assert dequant["glu_alpha"] == 1.0
+    assert dequant["glu_bias"] == 0.0
+    assert dequant["quant_mode"] == 1
+
+    unpermute = dict(calls)["unpermute"]
+    assert isinstance(unpermute, dict)
+    torch.testing.assert_close(
+        unpermute["probs"],
+        (topk_weights * torch.tensor([[True, False], [True, False], [True, True]])).to(torch.bfloat16),
+    )
+
+
+def test_selected_expert_moe_rejects_an_invalid_active_range() -> None:
+    moe = _load_npu_moe_module()
+
+    with pytest.raises(ValueError, match="active expert range"):
+        moe._grouped_moe_with_selected_experts_impl(
+            torch.empty(1, 16, dtype=torch.bfloat16),
+            torch.ones(1, 1, dtype=torch.bfloat16),
+            torch.zeros(1, 1, dtype=torch.int32),
+            torch.empty(4, 16, 32, dtype=torch.int8),
+            torch.empty(4, 16, 16, dtype=torch.int8),
+            torch.empty(4, 32),
+            torch.empty(4, 16),
+            num_total_experts=16,
+            start_expert_id=14,
+            num_experts_per_rank=4,
+        )
+
+
+@pytest.mark.parametrize("ep_size", (1, 2))
+def test_qwen35_bf16_grouped_moe_uses_native_layout(
+    monkeypatch: pytest.MonkeyPatch,
+    ep_size: int,
+) -> None:
+    from xllm.python import kernels
+
+    moe = _load_npu_moe_module()
+
+    hidden = torch.empty(3, 16, dtype=torch.bfloat16)
+    topk_weights = torch.tensor([[0.25, 0.75], [0.5, 0.5], [0.75, 0.25]], dtype=torch.bfloat16)
+    topk_ids = torch.tensor([[4, 0], [5, 1], [7, 6]] if ep_size > 1 else [[0, 1], [1, 2], [3, 2]], dtype=torch.int32)
+    w13 = torch.empty(4, 16, 32, dtype=torch.bfloat16)
+    w2 = torch.empty(4, 16, 16, dtype=torch.bfloat16)
+    expanded = torch.empty(6, 16, dtype=torch.bfloat16)
+    row_ids = torch.tensor([0, -1, 1, -1, 3, 2] if ep_size > 1 else [0, 1, 2, 3, 5, 4], dtype=torch.int32)
+    expert_tokens = torch.tensor([1, 1, 1, 1] if ep_size > 1 else [1, 2, 2, 1], dtype=torch.int64)
+    gate_up = torch.cat(
+        (
+            torch.zeros(6, 16, dtype=torch.bfloat16),
+            torch.ones(6, 16, dtype=torch.bfloat16),
+        ),
+        dim=-1,
+    )
+    expert_output = torch.arange(6 * 16, dtype=torch.bfloat16).reshape(6, 16)
+    if ep_size > 1:
+        expected = torch.stack(
+            (expert_output[0] * 0.25, expert_output[1] * 0.5, expert_output[3] * 0.75 + expert_output[2] * 0.25)
+        )
+    else:
+        expected = torch.stack(
+            (
+                expert_output[0] * 0.25 + expert_output[1] * 0.75,
+                expert_output[2] * 0.5 + expert_output[3] * 0.5,
+                expert_output[5] * 0.75 + expert_output[4] * 0.25,
+            )
+        )
+
+    def finalize_reference(*args: object, **kwargs: object) -> torch.Tensor:
+        # CANN FinalizeRoutingV2 mode 3: row_map[token*K+k] is a flat
+        # expanded-row offset; -1 routes contribute zero. Accumulate in FP32.
+        assert kwargs["drop_pad_mode"] == 3
+        expanded, probabilities, indices = args[0], args[4], args[5]
+        assert isinstance(expanded, torch.Tensor)
+        assert isinstance(probabilities, torch.Tensor)
+        assert isinstance(indices, torch.Tensor)
+        gathered = expanded.reshape(-1, 16).index_select(0, indices.clamp_min(0).long())
+        weighted = gathered.float().view(3, 2, 16) * probabilities.float().unsqueeze(-1)
+        weighted.masked_fill_(indices.view(3, 2, 1) < 0, 0)
+        return weighted.sum(dim=1).type_as(expanded)
+
+    init_routing = MagicMock(return_value=(expanded, row_ids, expert_tokens, torch.empty(0)))
+    group_gemm = MagicMock(side_effect=(gate_up, expert_output))
+    token_unpermute = MagicMock(return_value=expected)
+    finalize_routing = MagicMock(side_effect=finalize_reference)
+    silu_and_mul = MagicMock(return_value=torch.zeros(6, 16, dtype=torch.bfloat16))
+    monkeypatch.setattr(moe, "_group_gemm", group_gemm)
+    monkeypatch.setattr(
+        moe.torch_npu,
+        "npu_moe_init_routing_v2",
+        init_routing,
+    )
+    monkeypatch.setattr(
+        moe.torch_npu,
+        "npu_moe_token_unpermute",
+        token_unpermute,
+    )
+    monkeypatch.setattr(kernels, "silu_and_mul", silu_and_mul, raising=False)
+    monkeypatch.setattr(moe.torch_npu, "npu_moe_finalize_routing", finalize_routing, raising=False)
+
+    with monkeypatch.context() as cast_guard:
+        cast_guard.setattr(
+            torch.Tensor,
+            "to",
+            MagicMock(side_effect=AssertionError("BF16 MoE must consume native routing dtypes without casts")),
+        )
+        result = moe.grouped_moe_bf16(
+            hidden,
+            topk_weights,
+            topk_ids,
+            w13,
+            w2,
+            4 * ep_size,
+            0 if ep_size == 1 else 4,
+            4,
+        )
+
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+    assert init_routing.call_args.kwargs["active_expert_range"] == ([0, 4] if ep_size == 1 else [4, 8])
+    assert init_routing.call_args.kwargs["quant_mode"] == -1
+    assert group_gemm.call_count == 2
+    first_gemm = group_gemm.call_args_list[0].kwargs
+    second_gemm = group_gemm.call_args_list[1].kwargs
+    assert first_gemm["weight"] is w13
+    assert second_gemm["weight"] is w2
+    silu_and_mul.assert_called_once_with(gate_up)
+    assert first_gemm["group_list_type"] == 1
+    assert second_gemm["group_list_type"] == 1
+    torch.testing.assert_close(
+        second_gemm["x"],
+        torch.zeros(6, 16, dtype=torch.bfloat16),
+    )
+    if ep_size > 1:
+        token_unpermute.assert_not_called()
+        args = finalize_routing.call_args.args
+        assert args[0].shape == (2, 3, 16)
+        assert args[4] is topk_weights and args[5] is row_ids
+        assert finalize_routing.call_args.kwargs["drop_pad_mode"] == 3
+    else:
+        finalize_routing.assert_not_called()
+        assert token_unpermute.call_args.kwargs["probs"] is topk_weights
+        assert token_unpermute.call_args.kwargs["sorted_indices"] is row_ids
+
+
+@pytest.mark.parametrize("routing_dtype", (torch.float32, torch.bfloat16))
+@pytest.mark.parametrize("hidden_dtype", (torch.bfloat16, torch.float16))
+def test_alltoall_unpermute_preserves_fp32_router_weights(
+    monkeypatch: pytest.MonkeyPatch, routing_dtype: torch.dtype, hidden_dtype: torch.dtype
+) -> None:
+    from xllm.python import distributed, kernels
+    from xllm.python.model_executor import forward_context
+
+    moe = _load_npu_moe_module()
+    hidden = torch.ones(1, 8, dtype=hidden_dtype)
+    weights = torch.tensor([[0.12345679, 0.87654321]], dtype=routing_dtype)
+    ids = torch.tensor([[0, 1]], dtype=torch.int32)
+    group = SimpleNamespace(size=lambda: 2, rank=lambda: 0)
+    monkeypatch.setattr(distributed, "moe_ep_group", lambda _device: group, raising=False)
+    monkeypatch.setattr(forward_context, "in_acl_graph", lambda: False)
+    monkeypatch.setattr(
+        moe.torch_npu,
+        "npu_moe_init_routing_v2",
+        MagicMock(
+            return_value=(
+                torch.ones(2, 8, dtype=hidden_dtype),
+                torch.arange(2, dtype=torch.int32),
+                torch.tensor([1, 1, 0, 0], dtype=torch.int64),
+                None,
+            )
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        kernels,
+        "dynamic_quant",
+        MagicMock(return_value=(torch.ones(2, 8, dtype=torch.int8), torch.ones(2))),
+        raising=False,
+    )
+    monkeypatch.setattr(torch.distributed, "all_to_all_single", lambda received, sent, **_kwargs: received.copy_(sent))
+    monkeypatch.setattr(moe, "_alltoall_variable_rows", lambda value, *_args: value)
+    monkeypatch.setattr(moe, "_ep_grouped_w8a8", lambda *_args: torch.ones(2, 8, dtype=hidden_dtype))
+    unpermute = MagicMock(return_value=hidden)
+    monkeypatch.setattr(moe.torch_npu, "npu_moe_token_unpermute", unpermute, raising=False)
+    result = moe._ep_moe_w8a8_alltoall_impl(
+        hidden,
+        weights,
+        ids,
+        torch.empty(2, 8, 16, dtype=torch.int8),
+        torch.empty(2, 8, 8, dtype=torch.int8),
+        torch.ones(2, 16),
+        torch.ones(2, 8),
+        2,
+        0,
+        4,
+    )
+    torch.testing.assert_close(result, hidden, rtol=0, atol=0)
+    actual = unpermute.call_args.kwargs["probs"]
+    assert actual.dtype == torch.float32
+    torch.testing.assert_close(actual, weights.float(), rtol=0, atol=0)
+    if routing_dtype == torch.float32:
+        assert not torch.equal(actual, weights.to(hidden_dtype).float())
+
+
+@pytest.mark.parametrize("noncontiguous", (False, True))
+def test_encode_mega_moe_scale_uses_prepared_fp32_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+    noncontiguous: bool,
+) -> None:
+    moe = _load_npu_moe_module()
+    scale = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    offset = torch.zeros_like(scale)
+    if noncontiguous:
+        scale = scale.transpose(0, 1)
+        offset = offset.transpose(0, 1)
+    for tensor in (scale, offset):
+        monkeypatch.setattr(tensor, "to", MagicMock(side_effect=AssertionError("MegaMoE inputs already use FP32")))
+    encoded = torch.arange(6, dtype=torch.int64)
+    trans_quant_param = MagicMock(return_value=encoded)
+    monkeypatch.setattr(moe.torch_npu, "npu_trans_quant_param", trans_quant_param, raising=False)
+
+    result = moe.encode_mega_moe_scale(scale, offset)
+
+    actual_scale, actual_offset = trans_quant_param.call_args.args
+    torch.testing.assert_close(actual_scale, scale.reshape(-1))
+    torch.testing.assert_close(actual_offset, offset.reshape(-1))
+    assert actual_scale.is_contiguous() and actual_offset.is_contiguous()
+    assert trans_quant_param.call_args.kwargs["round_mode"] == 0
+    torch.testing.assert_close(result, encoded.reshape(scale.shape))
+
+
+@pytest.mark.parametrize("renormalize", (False, True))
+def test_npu_softmax_topk_uses_graph_safe_native_op(
+    monkeypatch: pytest.MonkeyPatch,
+    renormalize: bool,
+) -> None:
+    moe = _load_npu_moe_module()
+    logits = torch.zeros(2, 4, dtype=torch.bfloat16)
+    weights = torch.tensor([[0.3, 0.2], [0.4, 0.1]], dtype=torch.bfloat16)
+    expert_ids = torch.tensor([[1, 3], [0, 2]], dtype=torch.int32)
+    native_topk = MagicMock(return_value=(weights, expert_ids, torch.empty(0)))
+    monkeypatch.setattr(
+        moe.torch_npu,
+        "npu_moe_gating_top_k_softmax_v2",
+        native_topk,
+        raising=False,
+    )
+
+    actual_weights, actual_ids = moe.moe_fused_topk(
+        logits,
+        2,
+        renormalize,
+        "softmax",
+    )
+
+    native_topk.assert_called_once_with(logits, k=2, finished=None, renorm=int(renormalize), output_softmax=False)
+    torch.testing.assert_close(actual_weights, weights)
+    torch.testing.assert_close(actual_ids, expert_ids)
+
+
+def test_grouped_matmul_swiglu_quant_v2_requests_int8_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    moe = _load_npu_moe_module()
+    expected = (
+        torch.empty(0, dtype=torch.int8),
+        torch.empty(0, dtype=torch.float32),
+    )
+    calls: list[dict[str, object]] = []
+
+    def grouped_matmul_swiglu_quant_v2(**kwargs):
+        calls.append(kwargs)
+        return expected
+
+    monkeypatch.setattr(
+        moe.torch_npu,
+        "npu_grouped_matmul_swiglu_quant_v2",
+        grouped_matmul_swiglu_quant_v2,
+    )
+
+    result = moe._grouped_matmul_swiglu_quant_v2(
+        torch.empty(0),
+        torch.empty(0),
+        torch.empty(0),
+        torch.empty(0),
+        torch.empty(0),
+    )
+
+    assert result[0] is expected[0]
+    assert result[1] is expected[1]
+    assert calls[0]["quant_dtype"] == 1
+
+
+def test_moe_weight_format_cast_enables_internal_format(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    moe = _load_npu_moe_module()
+    config = SimpleNamespace(allow_internal_format=False)
+    monkeypatch.setattr(moe.torch, "npu", SimpleNamespace(config=config), raising=False)
+
+    calls: list[tuple[torch.Tensor, int]] = []
+
+    def format_cast(weight: torch.Tensor, acl_format: int) -> torch.Tensor:
+        calls.append((weight, acl_format))
+        return weight
+
+    monkeypatch.setattr(moe.torch_npu, "npu_format_cast", format_cast)
+    monkeypatch.setattr(moe.torch_npu, "get_npu_format", MagicMock(side_effect=(2, 29)))
+
+    weight = torch.empty(2, 4, 8, dtype=torch.int8)
+    assert moe.format_cast_nz(weight) is weight
+    assert config.allow_internal_format is True
+    assert calls == [(weight, 29)]
+    assert moe.format_cast_nz(weight) is weight
+    assert calls == [(weight, 29)]
+
+
+@pytest.mark.parametrize("limit", [0.0, 10.0])
+def test_megamoe_forwards_clamp_and_preserves_default(limit: float, monkeypatch: pytest.MonkeyPatch) -> None:
+    moe = _load_npu_moe_module()
+    hidden = torch.ones(3, 16, dtype=torch.bfloat16)
+    context = torch.zeros(4, dtype=torch.int32)
+    ids = torch.zeros(3, 2, dtype=torch.int32)
+    weights = torch.ones(3, 2, dtype=torch.float32)
+    w13 = torch.empty(4, 16, 32, dtype=torch.int8)
+    w2 = torch.empty(4, 16, 16, dtype=torch.int8)
+    s13 = torch.ones(4, 32, dtype=torch.int64)
+    s2 = torch.ones(4, 16, dtype=torch.int64)
+    active = torch.ones(3, dtype=torch.int8)
+    native = MagicMock(return_value=(hidden, torch.empty(4, dtype=torch.int32)))
+    monkeypatch.setattr(torch.ops.xllm_ops, "mega_moe", native, raising=False)
+    # Invoke the custom-op body on CPU; real NPU dispatch is tested by the
+    # separate device validation, not by this argument contract.
+    options = {} if limit == 0.0 else {"swiglu_limit": limit}
+    output = moe.mega_moe._init_fn(context, hidden, ids, weights, w13, w2, s13, s2, 8, 2, 256, 16, active, **options)
+    torch.testing.assert_close(output, hidden, rtol=0, atol=0)
+    args = native.call_args.args
+    assert args[-1] == limit
+    torch.testing.assert_close(args[-2], active, rtol=0, atol=0)
+    assert args[4][0] is w13 and args[5][0] is w2
+    assert args[6][0] is s13 and args[7][0] is s2
+    fake = moe._mega_moe_python_fake(context, hidden, ids, weights, w13, w2, s13, s2, 8, 2, 256, 16, active, **options)
+    assert fake.shape == hidden.shape and fake.dtype == hidden.dtype
+
+
+@pytest.mark.parametrize(
+    "active",
+    [
+        torch.tensor([1, 0], dtype=torch.int8),
+        torch.tensor([True, False], dtype=torch.bool),
+        torch.zeros(2, dtype=torch.bool),
+    ],
+)
+def test_megamoe_clones_routing_before_native_mutation_and_clears_padding(
+    active: torch.Tensor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    moe = _load_npu_moe_module()
+    hidden = torch.tensor([[1.0, 2.0], [float("nan"), float("inf")]], dtype=torch.bfloat16)
+    ids = torch.tensor([[0, 1], [1, 0]], dtype=torch.int32)
+    weights = torch.ones(2, 2)
+
+    def invoke(*args: object) -> tuple[torch.Tensor, torch.Tensor]:
+        # Model the A3 native kernel's in-place sentinel writes. Only the
+        # wrapper's private routing copy may change, including under Graph.
+        assert args[2] is not ids
+        assert args[2].data_ptr() != ids.data_ptr()
+        args[2][~args[-2].bool()] = 4
+        return hidden.clone(), torch.empty(2, dtype=torch.int32)
+
+    native = MagicMock(side_effect=invoke)
+    monkeypatch.setattr(torch.ops.xllm_ops, "mega_moe", native, raising=False)
+    output = moe.mega_moe._init_fn(
+        torch.zeros(4, dtype=torch.int32),
+        hidden,
+        ids,
+        weights,
+        torch.empty(2, 2, 4, dtype=torch.int8),
+        torch.empty(2, 2, 2, dtype=torch.int8),
+        torch.ones(2, 4, dtype=torch.int64),
+        torch.ones(2, 2, dtype=torch.int64),
+        4,
+        2,
+        256,
+        16,
+        active,
+        10.0,
+    )
+    args = native.call_args.args
+    inactive = ~active.bool()
+    torch.testing.assert_close(args[-2], active.to(torch.int8), rtol=0, atol=0)
+    assert args[2] is not ids
+    assert args[2].data_ptr() != ids.data_ptr()
+    torch.testing.assert_close(args[2][inactive], torch.full_like(ids[inactive], 4), rtol=0, atol=0)
+    assert args[1] is hidden and args[3] is weights
+    torch.testing.assert_close(ids, torch.tensor([[0, 1], [1, 0]], dtype=torch.int32), rtol=0, atol=0)
+    torch.testing.assert_close(output[inactive], torch.zeros_like(hidden[inactive]), rtol=0, atol=0)
+    torch.testing.assert_close(output[~inactive], hidden[~inactive], rtol=0, atol=0)
+    assert torch.isnan(hidden[1, 0])  # Caller storage is never modified.
+
+
+@pytest.mark.parametrize("limit", [-1.0, float("nan"), float("inf"), 1e40])
+def test_megamoe_rejects_invalid_clamp_before_native_call(monkeypatch: pytest.MonkeyPatch, limit: float) -> None:
+    moe = _load_npu_moe_module()
+    native = MagicMock(side_effect=AssertionError("Invalid clamp must not reach the device"))
+    monkeypatch.setattr(torch.ops.xllm_ops, "mega_moe", native, raising=False)
+    hidden = torch.ones(2, 8, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="SwiGLU limit"):
+        moe.mega_moe._init_fn(
+            torch.zeros(4, dtype=torch.int32),
+            hidden,
+            torch.zeros(2, 2, dtype=torch.int32),
+            torch.ones(2, 2),
+            torch.empty(2, 8, 16, dtype=torch.int8),
+            torch.empty(2, 8, 8, dtype=torch.int8),
+            torch.ones(2, 16, dtype=torch.int64),
+            torch.ones(2, 8, dtype=torch.int64),
+            4,
+            2,
+            256,
+            16,
+            swiglu_limit=limit,
+        )
+    native.assert_not_called()

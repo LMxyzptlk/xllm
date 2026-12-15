@@ -1,0 +1,120 @@
+/* Copyright 2025-2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#pragma once
+
+#include <folly/Function.h>
+
+#include <atomic>
+#include <functional>
+#include <future>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "common/macros.h"
+#include "common/options.h"
+#include "common/rate_limiter.h"
+#include "common/types.h"
+#include "engine.h"
+#include "framework/request/request_params.h"
+namespace xllm {
+
+class Master {
+ public:
+  explicit Master(const Options& options, EngineType type);
+  virtual ~Master();
+  // Rank-0 masters override this to start the scheduler loop. Non-zero
+  // ranks use the default implementation, which starts a background idle
+  // thread. The destructor stops that thread.
+  virtual void run();
+  // Block until the idle thread exits (SIGINT/SIGTERM). Used by the
+  // binary when no HTTP server is started on a non-leader rank.
+  void wait();
+  virtual const Options& options() const { return options_; }
+  EngineType engine_type() const { return engine_type_; }
+
+  virtual bool sleep() { return false; }
+
+  virtual bool wakeup() { return false; }
+
+  virtual bool wakeup(const WakeupOptions& options) { return false; }
+
+  virtual bool update_weights(const std::string& weights_path) { return false; }
+
+  // Multi-tenant LoRA serving. Default: not supported by this master
+  // type; the HTTP layer rejects with an explicit error. lora_int_id is
+  // the API-assigned adapter id every worker must adopt.
+  virtual bool load_lora_broadcast(const std::string& lora_name,
+                                   const std::string& lora_path,
+                                   const std::string& base_model_name,
+                                   uint64_t lora_int_id) {
+    return false;
+  }
+
+  virtual bool unload_lora_broadcast(const std::string& lora_name) {
+    return false;
+  }
+
+  // Start/stop online timeline profiling on all workers. Forwards to the
+  // engine, which broadcasts to every worker. CUDA only for now.
+  virtual bool start_profile() {
+    return engine_ ? engine_->start_profile() : false;
+  }
+
+  virtual bool stop_profile() {
+    return engine_ ? engine_->stop_profile() : false;
+  }
+
+  MasterStatus get_master_status() const { return master_status_; }
+
+  bool is_sleeping() const { return master_status_ != MasterStatus::WAKEUP; }
+
+  void set_master_status(MasterStatus master_status) {
+    master_status_ = master_status;
+  }
+
+  RateLimiter* get_rate_limiter() { return &rate_limiter_; }
+
+ protected:
+  // node_rank == 0. Only the base class and derived masters branch on this;
+  // no external caller needs it.
+  bool is_leader() const { return options_.node_rank() == 0; }
+
+  Options options_;
+  EngineType engine_type_ = EngineType::INVALID;
+  std::unique_ptr<Engine> engine_;
+  RateLimiter rate_limiter_;
+  MasterStatus master_status_{MasterStatus::WAKEUP};
+
+ private:
+  static void handle_shutdown_signal(int signum);
+  static std::atomic<bool> idle_running_;
+  std::thread idle_thread_;
+};
+
+std::optional<std::string> validate_vlm_speculative_pd_transfer_mode(
+    const Options& options,
+    const std::string& model_type);
+
+std::optional<std::string> validate_qwen_dcp_topology(int32_t global_world_size,
+                                                      int32_t dp_size,
+                                                      int32_t kv_split_size);
+
+std::unique_ptr<Master> create_master(const std::string& backend,
+                                      const Options& options);
+
+}  // namespace xllm

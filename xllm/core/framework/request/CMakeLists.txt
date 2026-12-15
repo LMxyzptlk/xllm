@@ -1,0 +1,141 @@
+include(cc_library)
+include(cc_binary)
+
+# Keep the timing domain independently testable without Torch or a device.
+cc_library(
+  NAME
+    request_timing
+  HDRS
+    request_timing.h
+  SRCS
+    request_timing.cpp
+  DEPS
+    Threads::Threads
+)
+
+cc_library(
+  NAME
+    sequence_step_history
+  HDRS
+    sequence_step_history.h
+  SRCS
+    sequence_step_history.cpp
+  DEPS
+    Threads::Threads
+)
+
+cc_library(
+  NAME
+    request
+  HDRS
+    request_token_accounting.h
+    dit_request.h
+    encode_request.h
+    dit_input_sources.h
+    dit_source_decoder.h
+    dit_request_params.h
+    dit_request_parser.h
+    finish_reason.h
+    incremental_decoder.h
+    request_base.h
+    request.h
+    request_metrics.h
+    request_speculative_metrics.h
+    request_timing.h
+    request_timing_proto.h
+    llm_request_factory.h
+    structured_output_compiler.h
+    vlm_request_factory.h
+    dit_request.h
+    request_output.h
+    usage.h
+    dit_request_output.h
+    dit_request_params.h
+    request_params.h
+    reasoning_splitter.h
+    sample_slot.h
+    sequence.h
+    sequence_logprob_state.h
+    sequence_kv_state.h
+    sequences_group.h
+    request_state.h
+    stopping_checker.h
+    priority_comparator.h
+  SRCS
+    dit_request.cpp
+    encode_request.cpp
+    dit_input_sources.cpp
+    dit_source_decoder.cpp
+    finish_reason.cpp
+    incremental_decoder.cpp
+    request.cpp
+    request_metrics.cpp
+    request_speculative_metrics.cpp
+    request_base.cpp
+    llm_request_factory.cpp
+    structured_output_compiler.cpp
+    vlm_request_factory.cpp
+    dit_request.cpp
+    request_output.cpp
+    dit_request_output.cpp
+    request_params.cpp
+    reasoning_splitter.cpp
+    sample_slot.cpp
+    dit_request_params.cpp
+    dit_request_parser.cpp
+    sequence.cpp
+    sequence_logprob_state.cpp
+    sequence_kv_state.cpp
+    sequences_group.cpp
+    request_state.cpp
+    stopping_checker.cpp
+    priority_comparator.cpp
+  DEPS
+    :config
+    :constraint
+    :processors
+    :request_timing
+    :sequence_step_history
+    :observability
+    :kv_cache
+    :block_hasher
+    :encoder_cache
+    :block
+    :tokenizer
+    :chat_template
+    :chat_template_base
+    :multimodal
+    :encoder_result
+    :embedding_receive_state
+    :reasoning
+    :util
+    :json_object_grammar
+    :xgrammar_constraint
+    glog::glog
+    absl::strings
+    absl::time
+    proto::xllm_proto
+    torch
+)
+
+cc_binary(
+  NAME
+    request_state_benchmark
+  SRCS
+    request_state_benchmark.cpp
+  DEPS
+    :request
+    torch
+    benchmark::benchmark
+    benchmark::benchmark_main
+)
+target_link_libraries(request_state_benchmark
+                      PUBLIC
+                      Python::Python
+                      $<$<BOOL:${USE_NPU}>:ascendcl>
+                      $<$<BOOL:${USE_NPU}>:hccl>
+                      $<$<BOOL:${USE_NPU}>:c_sec>
+                      $<$<BOOL:${USE_NPU}>:nnopbase>)
+target_link_options(request_state_benchmark
+                    PRIVATE
+                    $<$<BOOL:${USE_MLU}>:-Wl,--no-as-needed>)

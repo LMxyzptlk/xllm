@@ -1,0 +1,180 @@
+/* Copyright 2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#pragma once
+
+#include <pybind11/pybind11.h>
+#include <torch/torch.h>
+
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+#include "core/framework/model/model_input_params.h"
+
+namespace xllm::layer {
+struct AttentionMetadata;
+struct ExpandedDecodeMetadata;
+}  // namespace xllm::layer
+
+namespace xllm {
+
+struct ModelInputParams;
+
+void register_attention_metadata_views(pybind11::module_& module);
+
+class PyExpandedDecodeMetadataView final {
+ public:
+  explicit PyExpandedDecodeMetadataView(
+      std::shared_ptr<layer::AttentionMetadata> metadata);
+
+  bool enabled() const;
+  pybind11::object kv_seq_lens() const;
+  pybind11::object block_table() const;
+  pybind11::object paged_kv_indptr() const;
+  pybind11::object paged_kv_indices() const;
+  pybind11::object paged_kv_last_page_len() const;
+  pybind11::object paged_attention_tiling_data() const;
+  pybind11::object kv_seq_lens_host() const;
+  const std::vector<int32_t>& kv_seq_lens_host_values() const;
+
+ private:
+  const layer::ExpandedDecodeMetadata& metadata() const;
+
+  std::shared_ptr<layer::AttentionMetadata> metadata_;
+};
+
+class PyAttentionMetadataView final {
+ public:
+  explicit PyAttentionMetadataView(
+      std::shared_ptr<layer::AttentionMetadata> metadata);
+  PyAttentionMetadataView(std::shared_ptr<layer::AttentionMetadata> metadata,
+                          const ModelInputParams& params,
+                          int32_t dummy_token_count = 1);
+
+  const torch::Tensor& slot_mapping() const;
+  pybind11::object engram_lookback_token_ids() const;
+  pybind11::object engram_lookback_positions() const;
+  pybind11::object local_slot_mapping() const;
+  // Tokens covered by one block-table column, including all kv_split pages.
+  int32_t block_size() const;
+
+  int32_t kv_split_size() const;
+  int32_t kv_split_rank() const;
+  bool has_kv_shard() const;
+  const torch::Tensor& paged_kv_indptr() const;
+  const torch::Tensor& paged_kv_indices() const;
+  const torch::Tensor& paged_kv_last_page_len() const;
+  pybind11::object qo_indptr() const;
+  pybind11::object q_cu_seq_lens() const;
+#if defined(USE_NPU)
+  const std::vector<int64_t>& q_cu_seq_lens_host_values() const;
+  // Host twin of has_initial_state: the same host validity vector the NPU
+  // metadata builder materialized the device tensor from. Empty when the
+  // materialized tensor is absent or its row count diverges from the host
+  // vector (dummy / graph-padded forms), so callers must length-check
+  // before trusting it and fall back to the tensor otherwise.
+  const std::vector<int64_t>& linear_state_validity_host_values() const;
+#endif
+  pybind11::object kv_cu_seq_lens() const;
+  pybind11::object kv_seq_lens_host() const;
+  const std::vector<int32_t>& kv_seq_lens_host_values() const;
+  const std::vector<int32_t>& new_cache_slots_host_values() const;
+  pybind11::object q_seq_lens_host() const;
+  pybind11::dict typed_block_tables() const;
+  pybind11::object block_table_for(int32_t block_type) const;
+  pybind11::list multi_block_tables() const;
+  const std::vector<int32_t>& engram_history() const;
+  pybind11::object block_table() const;
+  pybind11::object kv_seq_lens() const;
+  pybind11::object linear_state_indices() const;
+  pybind11::object linear_state_read_indices() const;
+  pybind11::object linear_state_write_indices() const;
+  const std::vector<int32_t>& kpool_query_lens() const;
+  pybind11::object num_accepted_tokens() const;
+  pybind11::object has_initial_state() const;
+  const std::vector<int32_t>& dp_execution_token_counts() const;
+  const std::vector<int32_t>& raw_dp_execution_token_counts() const;
+  const std::vector<int32_t>& dp_global_kv_max_seq_lens() const;
+  const std::vector<int32_t>& dp_is_decode() const;
+  pybind11::object q_seq_lens() const;
+  PyExpandedDecodeMetadataView expanded_decode_metadata() const;
+  int64_t max_query_len() const;
+  int64_t max_seq_len() const;
+  pybind11::object dsa_metadata() const;
+  void set_dsa_metadata(pybind11::object value);
+  pybind11::object dsa_positions() const;
+  void set_dsa_positions(pybind11::object value);
+  pybind11::object dsa_cos_sin() const;
+  void set_dsa_cos_sin(pybind11::object value);
+  pybind11::object dsa_c4_cos_sin() const;
+  void set_dsa_c4_cos_sin(pybind11::object value);
+  pybind11::object dsa_c128_cos_sin() const;
+  void set_dsa_c128_cos_sin(pybind11::object value);
+  int64_t dsa_graph_block_table_cols() const;
+  void set_dsa_graph_block_table_cols(int64_t value);
+  bool dsa_graph_mode() const;
+  void set_dsa_graph_mode(bool value);
+  bool is_prefill() const;
+  bool is_chunked_prefill() const;
+  bool is_mixed() const;
+  bool is_spec_verify() const;
+  bool keep_cp_aux_in_gather_order() const;
+  bool use_dflash_proposal_attention() const;
+  bool is_dummy() const;
+  // Rows per logical sequence of a NON-expanded spec-verify batch (1 = plain
+  // decode / expanded verify). Exported so the graph runner can key and admit
+  // a verify pack without guessing from the token-row count.
+  int32_t num_speculative_tokens() const;
+
+ private:
+  static torch::Tensor make_host_int32_view(
+      const std::shared_ptr<layer::AttentionMetadata>& metadata,
+      std::vector<int32_t>& host_vec);
+
+  std::shared_ptr<layer::AttentionMetadata> metadata_;
+  torch::Tensor kv_seq_lens_host_;
+  torch::Tensor q_seq_lens_host_;
+  std::vector<int32_t> new_cache_slots_host_values_;
+#if defined(USE_NPU)
+  std::vector<int64_t> linear_state_validity_host_values_;
+#endif
+  TypedBlockTables typed_block_tables_;
+  std::vector<int32_t> engram_history_;
+  torch::Tensor linear_state_indices_;
+  torch::Tensor linear_state_read_indices_;
+  torch::Tensor num_accepted_tokens_;
+  // Keep the pinned host source alive while the asynchronous H2D copy is in
+  // flight. The copy stream is also registered with this tensor below so the
+  // allocator does not recycle its storage too early.
+  torch::Tensor engram_lookback_host_staging_;
+  torch::Tensor engram_lookback_token_ids_;
+  torch::Tensor engram_lookback_positions_;
+  std::vector<int32_t> dp_execution_token_counts_;
+  std::vector<int32_t> raw_dp_execution_token_counts_;
+  std::vector<int32_t> dp_global_kv_max_seq_lens_;
+  std::vector<int32_t> dp_is_decode_;
+  int32_t num_speculative_tokens_ = 0;
+  std::shared_ptr<void> dsa_metadata_holder_;
+  torch::Tensor dsa_positions_;
+  torch::Tensor dsa_cos_sin_;
+  torch::Tensor dsa_c4_cos_sin_;
+  torch::Tensor dsa_c128_cos_sin_;
+  int64_t dsa_graph_block_table_cols_ = 0;
+  bool dsa_graph_mode_ = false;
+  bool keep_cp_aux_in_gather_order_ = false;
+};
+
+}  // namespace xllm

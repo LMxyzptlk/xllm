@@ -1,0 +1,146 @@
+include(cc_test)
+
+cc_test(
+  NAME
+    dflash2_grouped_conv_common_test
+  CPU_ONLY
+  SRCS
+    dflash2_grouped_conv_test.cpp
+  DEPS
+    :common_layers
+    :state_dict
+    torch
+    glog::glog
+    GTest::gtest_main
+)
+
+cc_test(
+  NAME
+    compressed_tensors_test
+  CPU_ONLY
+  SRCS
+    compressed_tensors_test.cpp
+  DEPS
+    :config
+    :state_dict
+    glog::glog
+    GTest::gtest_main
+)
+
+# Backend-independent DSA sharing policy. Keep this target outside platform
+# subdirectories so CUDA, MLU, NPU, and DCU test builds all register it.
+cc_test(
+  NAME
+    dsa_topk_share_plan_test
+  CPU_ONLY
+  SRCS
+    dsa_topk_share_plan_test.cpp
+  DEPS
+    GTest::gtest_main
+    glog::glog
+)
+
+# Model-declared logical tables are expanded using CPU tensors only.
+cc_test(
+  NAME
+    dsa_metadata_builder_test
+  CPU_ONLY
+  SRCS
+    dsa_metadata_builder_test.cpp
+  DEPS
+    :common_layers
+    GTest::gtest_main
+)
+target_link_libraries(dsa_metadata_builder_test
+                      PUBLIC
+                      Python::Python
+                      $<$<BOOL:${USE_NPU}>:ascendcl>
+                      $<$<BOOL:${USE_NPU}>:hccl>
+                      $<$<BOOL:${USE_NPU}>:c_sec>
+                      $<$<BOOL:${USE_NPU}>:nnopbase>)
+
+cc_test(
+  NAME
+    attention_metadata_builder_test
+  SRCS
+    attention_metadata_builder_test.cpp
+  DEPS
+    :common_layers
+    GTest::gtest_main
+)
+
+target_link_libraries(attention_metadata_builder_test PUBLIC Python::Python)
+
+cc_test(
+  NAME
+    rotary_embedding_util_test
+  CPU_ONLY
+  SRCS
+    rotary_embedding_util_test.cpp
+  DEPS
+    :common_layers
+    glog::glog
+    torch
+    GTest::gtest_main
+)
+
+# Loading-time channel permutations require only CPU tensors.
+cc_test(
+  NAME
+    deepseek_loader_rope_test
+  CPU_ONLY
+  SRCS
+    deepseek_loader_rope_test.cpp
+  DEPS
+    absl::strings
+    glog::glog
+    torch
+    GTest::gtest_main
+)
+
+# DeepSeek-V4 prefill CP split arithmetic. Kept outside the platform
+# subdirectories: the split math has no accelerator or ProcessGroup dependency,
+# so every platform build can verify it.
+cc_test(
+  NAME
+    deepseek_v4_cp_split_test
+  CPU_ONLY
+  SRCS
+    deepseek_v4_cp_split_test.cpp
+  DEPS
+    :parallel_state
+    glog::glog
+    torch
+    GTest::gtest_main
+)
+
+if(USE_CUDA)
+  add_subdirectory(cuda)
+endif()
+
+if(USE_MLU)
+  add_subdirectory(mlu)
+endif()
+
+if(USE_MUSA)
+  add_subdirectory(musa)
+endif()
+
+if(USE_NPU)
+  add_subdirectory(npu)
+  cc_test(
+    NAME
+      attention_mask_test
+    SRCS
+      attention_mask_test.cpp
+      ${PROJECT_SOURCE_DIR}/xllm/core/layers/common/attention_mask.cpp
+    DEPS
+      torch
+      GTest::gtest_main
+  )
+  add_subdirectory(npu_torch)
+endif()
+
+if(USE_DCU)
+  add_subdirectory(dcu)
+endif()

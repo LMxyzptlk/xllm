@@ -1,0 +1,269 @@
+/* Copyright 2025-2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#pragma once
+
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "core/framework/multimodal/mm_data_item.h"
+#include "runtime/forward_shared_memory_manager.h"
+#include "runtime/worker.h"
+#include "worker.pb.h"
+
+namespace xllm {
+
+class WorkerPrefetchSession;
+
+class WorkerService : public proto::DistributeWorker {
+ public:
+  WorkerService(runtime::Options options, const torch::Device& device);
+  WorkerService(runtime::Options options,
+                const torch::Device& device,
+                std::unique_ptr<Worker> worker);
+
+  virtual ~WorkerService();
+
+  void set_worker(std::unique_ptr<Worker> worker);
+
+  void create_polling_shm_thread(
+      std::unique_ptr<ForwardSharedMemoryManager> input_shm_manager,
+      std::unique_ptr<ForwardSharedMemoryManager> output_shm_manager);
+
+  // service functions
+  void Hello(::google::protobuf::RpcController* controller,
+             const proto::Status* request,
+             proto::Status* response,
+             ::google::protobuf::Closure* done) override;
+
+  void InitModel(::google::protobuf::RpcController* controller,
+                 const proto::InitModelRequest* request,
+                 proto::Status* response,
+                 ::google::protobuf::Closure* done) override;
+
+  void ProcessGroupTest(::google::protobuf::RpcController* controller,
+                        const proto::Empty* request,
+                        proto::Status* response,
+                        ::google::protobuf::Closure* done) override;
+
+  void ProfileDeviceMemory(::google::protobuf::RpcController* controller,
+                           const proto::Empty* request,
+                           proto::DeviceMemory* response,
+                           ::google::protobuf::Closure* done) override;
+
+  void ProfileCacheCapacity(::google::protobuf::RpcController* controller,
+                            const proto::Empty* request,
+                            proto::CacheBlockCounts* response,
+                            ::google::protobuf::Closure* done) override;
+
+  void AllocateKVCache(::google::protobuf::RpcController* controller,
+                       const proto::AllocateKVCacheRequest* request,
+                       proto::AllocateKVCacheResponse* response,
+                       ::google::protobuf::Closure* done) override;
+
+  // Preserve the wire method for workers started by pre-upgrade masters.
+  void SetSpeculativeValidateTimePredictor(
+      ::google::protobuf::RpcController* controller,
+      const proto::SpeculativeValidateTimePredictor* request,
+      proto::Status* response,
+      ::google::protobuf::Closure* done) override;
+
+  void PullKVCache(::google::protobuf::RpcController* controller,
+                   const proto::PullKVCacheRequest* req,
+                   proto::Status* resp,
+                   ::google::protobuf::Closure* done) override;
+
+  void TransferBlocks(::google::protobuf::RpcController* controller,
+                      const proto::BlockTransferInfos* req,
+                      proto::TransferStatus* resp,
+                      ::google::protobuf::Closure* done) override;
+
+  void PrefetchFromStorage(google::protobuf::RpcController* controller,
+                           const proto::PrefetchRequest* req,
+                           proto::Status* resp,
+                           google::protobuf::Closure* done) override;
+
+  void ProbeStorage(google::protobuf::RpcController* controller,
+                    const proto::BlockTransferInfos* req,
+                    proto::ProbeStorageResponse* resp,
+                    google::protobuf::Closure* done) override;
+
+  void GetCacheInfo(::google::protobuf::RpcController* controller,
+                    const proto::Empty* req,
+                    proto::CacheInfo* resp,
+                    ::google::protobuf::Closure* done) override;
+
+  void LinkCluster(::google::protobuf::RpcController* controller,
+                   const proto::ClusterInfo* req,
+                   proto::Status* resp,
+                   ::google::protobuf::Closure* done) override;
+
+  void UnlinkCluster(::google::protobuf::RpcController* controller,
+                     const proto::ClusterInfo* req,
+                     proto::Status* resp,
+                     ::google::protobuf::Closure* done) override;
+
+  void ExecuteModel(::google::protobuf::RpcController* controller,
+                    const proto::ForwardInput* pb_fwd_input,
+                    proto::ForwardOutput* pb_forward_output,
+                    ::google::protobuf::Closure* done) override;
+
+  void GetLastStepResult(::google::protobuf::RpcController* controller,
+                         const proto::Empty* req,
+                         proto::ForwardOutput* pb_forward_output,
+                         ::google::protobuf::Closure* done) override;
+
+  void GetActiveActivationMemory(::google::protobuf::RpcController* controller,
+                                 const proto::Empty* req,
+                                 proto::ActivationMemory* resp,
+                                 ::google::protobuf::Closure* done) override;
+
+  void UpdateWeights(::google::protobuf::RpcController* controller,
+                     const proto::UpdateWeightsRequest* req,
+                     proto::Status* resp,
+                     ::google::protobuf::Closure* done);
+
+  // Multi-tenant LoRA serving: run the adapter load on this worker's
+  // threadpool (same executor as ExecuteModel / model init) so the
+  // CPU->device copy happens on a thread with a primed device context.
+  void LoadLoraAdapter(::google::protobuf::RpcController* controller,
+                       const proto::LoadLoraAdapterRequest* req,
+                       proto::Status* resp,
+                       ::google::protobuf::Closure* done) override;
+
+  void UnloadLoraAdapter(::google::protobuf::RpcController* controller,
+                         const proto::UnloadLoraAdapterRequest* req,
+                         proto::Status* resp,
+                         ::google::protobuf::Closure* done) override;
+
+  void Sleep(::google::protobuf::RpcController* controller,
+             const proto::SleepRequest* req,
+             proto::Status* resp,
+             ::google::protobuf::Closure* done) override;
+
+  void Wakeup(::google::protobuf::RpcController* controller,
+              const proto::WakeupRequest* req,
+              proto::Status* resp,
+              ::google::protobuf::Closure* done) override;
+
+  void StartProfile(::google::protobuf::RpcController* controller,
+                    const proto::Empty* req,
+                    proto::Status* resp,
+                    ::google::protobuf::Closure* done) override;
+
+  void StopProfile(::google::protobuf::RpcController* controller,
+                   const proto::Empty* req,
+                   proto::Status* resp,
+                   ::google::protobuf::Closure* done) override;
+
+  void PrepareEmbeddingReceive(
+      google::protobuf::RpcController* controller,
+      const proto::PrepareEmbeddingReceiveRequest* request,
+      proto::PrepareEmbeddingReceiveResponse* response,
+      google::protobuf::Closure* done) override;
+
+  void FreeEmbeddingReceive(google::protobuf::RpcController* controller,
+                            const proto::FreeEmbeddingReceiveRequest* request,
+                            proto::Status* response,
+                            google::protobuf::Closure* done) override;
+
+  void AcceptEmbeddingDelivery(
+      google::protobuf::RpcController* controller,
+      const proto::AcceptEmbeddingDeliveryRequest* request,
+      proto::AcceptEmbeddingDeliveryResponse* response,
+      google::protobuf::Closure* done) override;
+
+  void CancelEmbeddingRequest(
+      google::protobuf::RpcController* controller,
+      const proto::AbortEmbeddingReceiveRequest* request,
+      proto::Status* response,
+      google::protobuf::Closure* done) override;
+  void InitEmbeddingResources(google::protobuf::RpcController* controller,
+                              const proto::Empty* request,
+                              proto::Status* response,
+                              google::protobuf::Closure* done) override;
+
+  void ShutdownEmbeddingResources(google::protobuf::RpcController* controller,
+                                  const proto::Empty* request,
+                                  proto::Status* response,
+                                  google::protobuf::Closure* done) override;
+
+ private:
+  friend class WorkerServiceTestPeer;
+
+  void step(ForwardInput& fwd_input,
+            torch::Tensor& next_tokens,
+            torch::Tensor& logprobs,
+            torch::Tensor& top_tokens,
+            torch::Tensor& top_logprobs,
+            torch::Tensor& embeddings,
+            std::vector<std::vector<torch::Tensor>>& mm_embeddings,
+            std::vector<SpeculativeTokenStats>& speculative_token_stats,
+            std::vector<torch::Tensor>& dit_images,
+            std::vector<std::string>& dit_text_output,
+            std::vector<torch::Tensor>& dit_audio,
+            torch::Tensor& expert_load_data,
+            int64_t& prepared_token,
+            torch::Tensor& src_seq_idxes,
+            torch::Tensor& out_tokens,
+            torch::Tensor& out_logprobs,
+            std::vector<JsonObjectOutputError>& json_object_errors,
+            std::vector<std::string>& failed_request_ids,
+            std::vector<std::string>& unsafe_request_ids,
+            std::vector<MMDict>& mm_dict_vec,
+            std::vector<std::optional<EncoderResult>>& encoder_results);
+  std::vector<SpeculativeTokenStats> record_speculative_metrics_from_output(
+      const ForwardOutput& output,
+      const torch::Tensor& next_tokens);
+  DISALLOW_COPY_AND_ASSIGN(WorkerService);
+
+ private:
+  // runtime options
+  runtime::Options options_;
+  std::vector<std::string> speculative_position_labels_;
+
+  bool initialized_;
+
+  Device device_;
+
+  std::unique_ptr<Stream> stream_;
+
+  std::unique_ptr<Worker> worker_;
+
+  std::atomic<bool> stop_polling_{false};
+  std::unique_ptr<std::thread> polling_thread_;
+
+  std::mutex prefetch_mutex_;
+  std::vector<std::weak_ptr<WorkerPrefetchSession>> prefetch_sessions_;
+
+  // Producers drain before the stats pool; all pools drain before worker_.
+  // Null unless XLLM_STORE_PREFETCH_STATS is enabled.
+  std::unique_ptr<ThreadPool> prefetch_stats_threadpool_;
+  std::unique_ptr<ThreadPool> copy_threadpool_ = std::make_unique<ThreadPool>(
+      /*num_threads=*/5,
+      /*cpu_binding=*/false,
+      /*pool_name=*/"WorkerService.copy");
+  std::unique_ptr<ThreadPool> probe_threadpool_ = std::make_unique<ThreadPool>(
+      /*num_threads=*/8,
+      /*cpu_binding=*/false,
+      /*pool_name=*/"WorkerService.probe");
+  std::unique_ptr<ThreadPool> threadpool_;
+};
+
+}  // namespace xllm
